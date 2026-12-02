@@ -3,24 +3,33 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 import os
-import re
+from pathlib import Path
 import sys
 from typing import TYPE_CHECKING
 from typing import Any
 
+from amplifier_core.utils.truncate import SENSITIVE_KEYS
 from rich.console import Console
 
-from ..lib.settings import AppSettings, NotificationFlags
+from ..image_policy import image_tool_restrictions
+from ..lib.bundle_loader.discovery import DEFAULT_BUNDLE, WELL_KNOWN_BUNDLES
+from ..lib.env_vars import ENV_PATTERN, expand_env_vars
+from ..lib.settings import AppSettings, NotificationFlags, get_custom_routing_dir
 from ..lib.merge_utils import merge_module_items
 from ..lib.merge_utils import merge_tool_configs
+from ..lib.merge_utils import _normalize_module_entry
+from ..provider_loader import get_provider_info
 
 
 if TYPE_CHECKING:
     from amplifier_foundation.bundle import PreparedBundle
 
 logger = logging.getLogger(__name__)
+
+_REDACTION_SENTINEL = "[REDACTED]"
 
 
 def _warn_dropped_code_config(
@@ -144,10 +153,51 @@ async def resolve_bundle_config(
         # These are app-level policies: compose behavior bundles before prepare()
         # so modules get properly downloaded and installed via normal bundle machinery
         compose_behaviors: list[str] = []
+        # SECURITY: trusted_only=True — only honor app bundles from global/session
+        # scopes (outside the working directory).  A cloned repo must not be able
+        # to inject arbitrary bundles by placing them in .amplifier/settings.yaml.
+        app_bundles = app_settings.get_app_bundles(trusted_only=True)
+
+        # Shared image capability is a default, not a replacement host. Keep
+        # an explicit root's tool configuration (including allow_paid: false)
+        # above it, and leave explicitly added copies at their app-bundle
+        # position instead of composing the same behavior twice.
+        compose_defaults = [
+            uri for uri in _build_imagegen_behaviors() if uri not in app_bundles
+        ]
 
         # Modes system (runtime behavior overlays like /mode plan, /mode review)
         # Always available - users choose to use /mode commands or not
         compose_behaviors.extend(_build_modes_behaviors())
+
+        # CLI self-expertise (app-cli:cli-expert + a thin awareness pointer).
+        # Always composed: every session should be able to answer "how does
+        # this CLI work?" by delegating rather than guessing. Sourced from the
+        # installed package on disk, never a git URI, so the expert's docs
+        # always match the running CLI version.
+        compose_behaviors.extend(_build_app_cli_behaviors())
+
+        # Skills system (tool-skills module + curated Microsoft skills
+        # collection + visibility config + context instructions). Always
+        # composed, regardless of base bundle, so a tool-skills entry always
+        # exists for _ensure_default_skills_dirs() to append the CLI's own
+        # packaged skills dir onto.
+        compose_behaviors.extend(_build_skills_behaviors())
+
+        # Model routing (hooks-routing + the model_role contract + the
+        # role-definitions skill). Always composed: the CLI ships the routing
+        # UX, so the hook it describes must be present whatever the base
+        # bundle. sources.bundles["routing-matrix"] swaps the implementation.
+        compose_behaviors.extend(_build_routing_behaviors(app_settings))
+
+        # Wayfinder (in-session guidance channel). Always composed so every
+        # user gets the public wayfinder channel by default -- not just those
+        # who add an internal app bundle (e.g. made-support) that also brings
+        # it. Only the PUBLIC behavior is composed here; internal content packs
+        # ride separately via made-support's own hooks-wayfinder content_sources
+        # config, which layers on AFTER this (app bundles compose last), so no
+        # internal content leaks into the public default.
+        compose_behaviors.extend(_build_wayfinder_behaviors())
 
         # Notification behaviors (desktop and push notifications). The flags
         # object is the single source of truth for "is this enabled?" — the
@@ -157,11 +207,8 @@ async def resolve_bundle_config(
             _build_notification_behaviors(app_settings.get_notification_flags())
         )
 
-        # Add app bundles (user-configured bundles that are always composed).
-        # SECURITY: trusted_only=True — only honor app bundles from global/session
-        # scopes (outside the working directory).  A cloned repo must not be able
-        # to inject arbitrary bundles by placing them in .amplifier/settings.yaml.
-        app_bundles = app_settings.get_app_bundles(trusted_only=True)
+        # Add app bundles (user-configured bundles that are always composed)
+        # App bundles are explicit user configuration, composed AFTER notification behaviors
         if app_bundles:
             compose_behaviors = compose_behaviors + app_bundles
 
@@ -216,6 +263,7 @@ async def resolve_bundle_config(
             bundle_name,
             discovery,
             compose_behaviors=compose_behaviors if compose_behaviors else None,
+            compose_defaults=compose_defaults or None,
             source_overrides=combined_sources if combined_sources else None,
             bundle_source_overrides=bundle_sources if bundle_sources else None,
             progress_callback=_on_progress if status else None,
@@ -231,27 +279,100 @@ async def resolve_bundle_config(
         if status:
             status.stop()
 
+    tool_overrides = app_settings.get_tool_overrides(
+        session_id=session_id, project_slug=project_slug
+    )
+    image_settings = None
+    image_policy_sources = [copy.deepcopy(bundle_config.get("tools", []))]
+    if any(
+        isinstance(row, dict) and row.get("module") == "tool-image"
+        for row in [*bundle_config.get("tools", []), *tool_overrides]
+    ):
+        image_settings, settings_policies = _image_settings_policy(
+            app_settings, session_id=session_id, project_slug=project_slug
+        )
+        image_policy_sources.extend(settings_policies)
+        if not any(
+            isinstance(row, dict) and row.get("module") == "tool-image"
+            for row in bundle_config.get("tools", [])
+        ):
+            # A modules.tools declaration may introduce the tool even when
+            # its default behavior was unavailable. Give shared config a base
+            # to overlay; the explicit module still supplies its source/config.
+            bundle_config["tools"] = [
+                *bundle_config.get("tools", []), {"module": "tool-image"}
+            ]
+        # Shared config.tools fills in the default behavior before the CLI's
+        # ordinary general/modules/session overrides. Only image config is
+        # consumed here; this is not a second tool installation path.
+        for row in image_settings.get("config", {}).get("tools", []):
+            if isinstance(row, dict) and row.get("module") == "tool-image":
+                bundle_config["tools"] = _apply_config_overrides_to_section(
+                    bundle_config.get("tools", []),
+                    {"tool-image": row.get("config", {})},
+                )
+
     # ── General config overrides ──────────────────────────────────────────
     # The overrides.<id>.config section in settings.yaml provides a single
     # consistent path for overriding ANY module's config — providers, tools,
     # and hooks alike.  Applied BEFORE the dedicated override sections
     # (config.providers[], modules.tools[], config.notifications.*) so that
     # those more-specific sections take precedence on overlapping keys.
+    #
+    # overrides.<id>.config is keyed by module IDENTITY, not by mount
+    # location -- so it must reach a module wherever it's declared, including
+    # inside a sub-agent's own frontmatter (config["agents"][<name>]["tools"]
+    # etc.), not just the root bundle's providers/tools/hooks lists. Without
+    # this, a tool an agent introduces that never appears in the root lists
+    # (e.g. a query tool declared only in an agent's tools: section) never
+    # receives its override and silently falls back to module defaults / env
+    # vars.
     config_overrides = app_settings.get_config_overrides()
+    image_policy_sources.append(
+        [
+            {"module": module, "config": config}
+            for module, config in config_overrides.items()
+            if module in {"tool-image", "tool-filesystem"}
+        ]
+    )
     if config_overrides:
         for section_key in ("providers", "tools", "hooks"):
             section = bundle_config.get(section_key)
             if not section:
                 continue
-            for item in section:
-                if not isinstance(item, dict):
+            bundle_config[section_key] = _apply_config_overrides_to_section(
+                section, config_overrides
+            )
+
+        agents_section = bundle_config.get("agents")
+        if isinstance(agents_section, dict):
+            for agent_cfg in agents_section.values():
+                if not isinstance(agent_cfg, dict):
                     continue
-                module_id = item.get("module")
-                if module_id and module_id in config_overrides:
-                    override_cfg = config_overrides[module_id]
-                    if override_cfg:
-                        base_cfg = item.get("config", {}) or {}
-                        item["config"] = deep_merge(base_cfg, override_cfg)
+                for section_key in ("providers", "tools", "hooks"):
+                    agent_section = agent_cfg.get(section_key)
+                    if not agent_section:
+                        continue
+                    agent_cfg[section_key] = _apply_config_overrides_to_section(
+                        agent_section, config_overrides
+                    )
+
+        # `session.context` and `session.orchestrator` are single module
+        # entries, not lists, which is the ONLY reason they were missed by the
+        # list walk above -- a mount-location accident, exactly what the
+        # "keyed by module identity, not mount location" rule exists to rule
+        # out. Until this, no context-manager or orchestrator setting could be
+        # overridden from settings.yaml at all: `overrides.context-simple.config`
+        # was silently ignored.
+        session_section = bundle_config.get("session")
+        if isinstance(session_section, dict):
+            for session_key in ("context", "orchestrator"):
+                entry = session_section.get(session_key)
+                if not entry:
+                    continue
+                session_section[session_key] = _apply_config_overrides_to_entry(
+                    entry, config_overrides
+                )
 
     # Apply provider overrides (full merge — runtime config is policy, not source resolution).
     # `source` is a prepare/install-time directive: it was already honored above via
@@ -284,18 +405,11 @@ async def resolve_bundle_config(
 
     # Apply tool overrides from settings (e.g., allowed_write_paths for tool-filesystem)
     # Include session-scoped settings if session context provided
-    tool_overrides = app_settings.get_tool_overrides(
-        session_id=session_id, project_slug=project_slug
-    )
+    image_policy_sources.append(copy.deepcopy(tool_overrides))
     if tool_overrides:
-        if bundle_config.get("tools"):
-            # Bundle has tools - merge overrides with existing
-            bundle_config["tools"] = _apply_tool_overrides(
-                bundle_config["tools"], tool_overrides
-            )
-        else:
-            # Bundle has no tools - use overrides directly
-            bundle_config["tools"] = tool_overrides
+        bundle_config["tools"] = _apply_tool_overrides(
+            bundle_config.get("tools") or [], tool_overrides
+        )
     elif bundle_config.get("tools"):
         # No user overrides, but still apply CLI tool policies
         # (e.g., cwd in write paths, default skills dirs)
@@ -316,6 +430,17 @@ async def resolve_bundle_config(
             routing_hook_override["config"]["default_matrix"] = routing_config["matrix"]
         if "overrides" in routing_config:
             routing_hook_override["config"]["overrides"] = routing_config["overrides"]
+        # Always advertise the user's custom routing dir so a matrix named by
+        # routing.matrix that ONLY exists at get_custom_routing_dir() (e.g.
+        # written by `amplifier init`/`amplifier routing save`) is resolvable
+        # at runtime, not just listable via `amplifier routing list`. This is
+        # the fix for "Matrix file not found -- routing disabled" when the
+        # matrix genuinely exists in ~/.amplifier/routing/.
+        custom_routing_dir = get_custom_routing_dir()
+        if custom_routing_dir.is_dir():
+            routing_hook_override["config"]["custom_routing_dirs"] = [
+                str(custom_routing_dir)
+            ]
         # Change A: Enrich with any extra keys from overrides.hooks-routing.config.
         # Routing-section keys (default_matrix, overrides) always take precedence over
         # whatever came from the general config overrides block, so the routing-built keys
@@ -329,6 +454,36 @@ async def resolve_bundle_config(
             **hooks_routing_extra,
             **routing_hook_override["config"],
         }
+        # A hook the bundle does not already carry needs a `source`, or the
+        # module cannot load at all. `_apply_hook_overrides` APPENDS an
+        # override whose module is absent from the bundle's hooks list, and
+        # the appended dict is the mount-plan entry verbatim -- so without a
+        # source here, `hooks-routing` reaches the session as
+        # `{"module": "hooks-routing", "config": {...}}` and the kernel fails
+        # it by name at mount:
+        #
+        #   Failed to load hook 'hooks-routing': Module 'hooks-routing' not
+        #   found in prepared bundle. Available modules: [...]
+        #
+        # Measured on a bundle that does not include routing-matrix
+        # (`anchors-amp-dev`) with `routing.matrix: anthropic` in
+        # settings.yaml: the routing banner left the system prompt, the
+        # delegate tool dropped its `model_role` parameter (no
+        # `model_role_resolver` capability), and every `model_role` fell
+        # through to the default provider. Silent -- the user sees no
+        # routing, not an error.
+        #
+        # Only attached when the bundle has no hooks-routing of its own: the
+        # in-place merge path in `_apply_hook_overrides` lets the override's
+        # top-level keys win (merge_module_items: "child overrides parent,
+        # including 'source'"), so attaching unconditionally would clobber a
+        # bundle's deliberately pinned source. The URI is the routing-matrix
+        # bundle's canonical remote from WELL_KNOWN_BUNDLES -- the same one
+        # `amplifier routing` and `amplifier update` fetch -- narrowed to the
+        # hook module's subdirectory, matching the bundle's own
+        # behaviors/routing.yaml declaration.
+        if not _bundle_declares_hook(bundle_config.get("hooks"), "hooks-routing"):
+            routing_hook_override["source"] = _routing_hook_source()
         if routing_hook_override["config"]:
             hook_overrides.append(routing_hook_override)
 
@@ -345,9 +500,36 @@ async def resolve_bundle_config(
     if console:
         console.print(f"[dim]Bundle '{bundle_name}' prepared successfully[/dim]")
 
+    # Fail loud (before mount) on an unresolved *required* credential
+    # placeholder, instead of letting env-var expansion silently turn it
+    # into "" and letting the provider module fall back to its own ambient
+    # credential -- see _validate_provider_credentials for why this matters
+    # for the reuse-or-separate multi-instance flow.
+    raw_providers = bundle_config.get("providers")
+    if isinstance(raw_providers, list):
+        await _validate_provider_credentials(
+            raw_providers,
+            prepared_resolver=prepared.resolver,
+            configured_sources=combined_sources,
+        )
+
     # Expand environment variables
     # IMPORTANT: Must expand BEFORE syncing to mount_plan, so ${ANTHROPIC_API_KEY} etc. become actual values
     bundle_config = expand_env_vars(bundle_config)
+
+    if image_settings is not None:
+        # Normal tool merges union allow lists and replace scalar flags. Images
+        # must instead retain every denial, including pre-merge root policy and
+        # raw session restrictions. Expand paths before binding them to cwd.
+        restrictions = image_tool_restrictions(
+            *expand_env_vars({"declarations": image_policy_sources})["declarations"],
+            bundle_config.get("tools", []),
+            working_dir=Path.cwd(),
+        )
+        for row in bundle_config.get("tools", []):
+            if isinstance(row, dict) and row.get("module") == "tool-image":
+                row.setdefault("config", {}).update(copy.deepcopy(restrictions))
+        _retain_legacy_image_intent(bundle_config, image_settings)
 
     # CRITICAL: Sync providers, tools, and hooks to prepared.mount_plan so create_session() uses them
     # prepared.mount_plan is what create_session() uses, not bundle_config
@@ -383,6 +565,138 @@ async def resolve_bundle_config(
     # The behavior bundles handle root-session-only logic internally via parent_id check.
 
     return bundle_config, prepared
+
+
+def _image_settings_policy(
+    app_settings: AppSettings,
+    *,
+    session_id: str | None,
+    project_slug: str | None,
+) -> tuple[dict[str, Any], list[list[Any]]]:
+    """Read shared settings without rewriting them or weakening old denials."""
+    from amplifier_foundation.settings import read_yaml
+
+    from ..paths import get_amplifier_home
+
+    paths = copy.copy(app_settings.paths)
+    effective = app_settings
+    if session_id and project_slug:
+        paths.session_settings = (
+            get_amplifier_home()
+            / "projects"
+            / project_slug
+            / "sessions"
+            / session_id
+            / "settings.yaml"
+        )
+        effective = AppSettings(paths=paths)
+    settings = effective.get_merged_settings()
+    # Scope precedence still chooses ordinary pins. Restrictions also retain
+    # their original declarations: a later allow must not erase an earlier
+    # denial or turn an intersecting path limit into a union.
+    layers = [
+        settings,
+        *(
+            read_yaml(path)
+            for path in (
+                paths.global_settings,
+                paths.project_settings,
+                paths.local_settings,
+                paths.session_settings,
+            )
+            if path is not None
+        ),
+    ]
+    declarations: list[list[Any]] = []
+    for layer in layers:
+        declarations.extend(
+            layer.get(section, {}).get("tools", [])
+            for section in ("config", "modules")
+        )
+        declarations.append(
+            [
+                {"module": module, "config": row.get("config", {})}
+                for module, row in layer.get("overrides", {}).items()
+                if module in {"tool-image", "tool-filesystem"}
+                and isinstance(row, dict)
+            ]
+        )
+        legacy = layer.get("image_generation")
+        if isinstance(legacy, dict) and legacy.get("mode") == "off":
+            declarations.append(
+                [{"module": "tool-image", "config": {"allow_paid": False}}]
+            )
+    return settings, declarations
+
+
+def _retain_legacy_image_intent(
+    plan: dict[str, Any], settings: dict[str, Any]
+) -> None:
+    """Keep a saved backend on its account; never select a replacement account.
+
+    Only the new mount plan changes. Registered legacy backends own their
+    existing model/transport/credential binding; no provider is added or edited.
+    Unresolved/deselected intent remains visible to capabilities and diagnostics.
+    """
+    source = settings.get("image_generation", {})
+    mode = source.get("mode") if isinstance(source, dict) else None
+    providers = [
+        (row, True) for row in plan.get("providers", []) if isinstance(row, dict)
+    ]
+    mounted = {
+        row.get("instance_id") or row.get("id") or row.get("module")
+        for row, _present in providers
+    }
+    # Ordinary provider merging may omit a saved instance absent from a root
+    # with its own provider list. That is unavailability, not consent to route
+    # to a different account.
+    providers.extend(
+        (row, False)
+        for row in settings.get("config", {}).get("providers", [])
+        if isinstance(row, dict)
+        and (row.get("instance_id") or row.get("id") or row.get("module"))
+        not in mounted
+    )
+    legacy = []
+    for row, present in providers:
+        image = row.get("config", {}).get("image_generation")
+        if isinstance(image, dict) and "enabled" in image:
+            legacy.append((row, image, present))
+    selected = [
+        (row, image, present)
+        for row, image, present in legacy
+        if image.get("enabled") is True
+    ]
+    for tool in plan.get("tools", []):
+        if not isinstance(tool, dict) or tool.get("module") != "tool-image":
+            continue
+        config = tool.setdefault("config", {})
+        if mode == "off":
+            config["allow_paid"] = False
+            continue
+        if config.get("routing_blocked") or config.get("backend"):
+            continue
+        reason = None
+        if mode not in (None, "automatic", "selected"):
+            reason = "unsupported legacy image mode"
+        elif len(selected) == 1:
+            row, image, present = selected[0]
+            backend = image.get(
+                "id", str(row.get("module", "")).removeprefix("provider-")
+            )
+            if not present or row.get("enabled") is False:
+                reason = "the saved image provider is unavailable"
+            elif not isinstance(backend, str) or not backend or len(backend) > 100:
+                reason = "the saved image backend identifier is invalid"
+            else:
+                config["backend"] = backend
+        elif legacy or mode == "selected":
+            reason = "ambiguous or deselected legacy image providers"
+        if reason:
+            config["routing_blocked"] = True
+            logger.warning(
+                "Image routing blocked: %s; review the saved configuration.", reason
+            )
 
 
 def _sync_overrides_to_bundle(
@@ -513,6 +827,78 @@ def _map_id_to_instance_id(
     return result
 
 
+def _apply_config_overrides_to_entry(
+    entry: Any, config_overrides: dict[str, Any]
+) -> Any:
+    """Apply `overrides.<module-id>.config` to ONE module entry.
+
+    The single-entry sibling of :func:`_apply_config_overrides_to_section`, for
+    mount points that hold one module rather than a list -- `session.context`
+    and `session.orchestrator`.
+
+    Delegates to the list version so both paths share one definition of what an
+    override means (normalize, match by module id, deep-merge with the override
+    winning, preserve every other key, return the original object untouched
+    when nothing matches).
+    """
+    return _apply_config_overrides_to_section([entry], config_overrides)[0]
+
+
+def _apply_config_overrides_to_section(
+    section: list[Any], config_overrides: dict[str, Any]
+) -> list[Any]:
+    """Apply overrides.<module-id>.config to every entry in a module list section.
+
+    Shared by the root ``providers``/``tools``/``hooks`` override loop in
+    :func:`resolve_bundle_config` and by the same application to each agent's
+    own ``providers``/``tools``/``hooks`` sections (``config["agents"][name]``).
+    ``overrides.<id>.config`` is keyed by module identity, not by mount
+    location, so it must reach a module wherever it's declared.
+
+    Entries may be bare strings (shorthand for ``{"module": <string>}``) or
+    dicts -- the same shapes :func:`merge_module_lists` already tolerates via
+    ``_normalize_module_entry``. For each entry:
+
+    - Normalize (read-only) to find its module id. Entries that don't
+      normalize to a dict with a ``module`` id are returned unchanged.
+    - If there's no matching override, the ORIGINAL entry is returned
+      unchanged -- bare strings stay bare, dicts are returned by the same
+      reference (no gratuitous copy), so untouched entries are byte-identical.
+    - If there is a matching override, a NEW dict entry is produced: the
+      existing config (if any) deep-merged with the override (override wins
+      on key conflicts), with all other entry keys (``source``, ``module``,
+      ...) preserved.
+
+    Args:
+        section: A module list (providers/tools/hooks), possibly containing
+            bare strings and/or dicts.
+        config_overrides: The ``overrides.<id>.config`` map from settings.
+
+    Returns:
+        A new list with overrides applied. The original ``section`` list and
+        its untouched entries are not mutated.
+    """
+    if not section or not config_overrides:
+        return section
+
+    result: list[Any] = []
+    for item in section:
+        normalized = _normalize_module_entry(item)
+        if normalized is None:
+            result.append(item)
+            continue
+        module_id = normalized.get("module")
+        override_cfg = config_overrides.get(module_id) if module_id else None
+        if not override_cfg:
+            result.append(item)
+            continue
+        base_cfg = normalized.get("config", {}) or {}
+        merged_entry = dict(normalized)
+        merged_entry["config"] = deep_merge(base_cfg, override_cfg)
+        result.append(merged_entry)
+    return result
+
+
 def _apply_provider_overrides(
     providers: list[dict[str, Any]], overrides: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
@@ -544,6 +930,273 @@ def _apply_provider_overrides(
             result.append(provider)
 
     return result
+
+
+def _prune_to_secret_keys(value: Any) -> Any | None:
+    """Return a copy of ``value`` keeping ONLY secret-bearing branches.
+
+    Companion to ``redact_secrets()`` (amplifier_core.utils.truncate), which
+    is what *creates* the problem this solves: persisting a session redacts
+    every key in ``SENSITIVE_KEYS`` to the literal ``"[REDACTED]"``.  A resume
+    therefore needs to restore exactly those keys from live settings -- and
+    nothing else.  Using the SAME key set in both directions is deliberate:
+    if redaction ever learns a new secret key, the refresh learns it too, with
+    no second list to keep in sync.
+
+    Pruning rules:
+      - dict: keep a key outright if its name is a sensitive key; otherwise
+        recurse and keep the key only if something secret survives beneath it.
+        An empty result is reported as ``None`` (nothing to restore).
+      - list: kept WHOLE if any element carries a secret anywhere, else
+        dropped. Lists are *replaced* (not merged) by ``deep_merge``, so a
+        partially-pruned list would silently truncate the merged result --
+        all-or-nothing is the only safe choice.
+      - scalars: never secret on their own (only a *key* marks a secret).
+
+    Returns:
+        Pruned structure, or None when it holds no secret at any depth.
+    """
+    if isinstance(value, dict):
+        kept: dict[str, Any] = {}
+        for key, sub_value in value.items():
+            if isinstance(key, str) and key.lower() in SENSITIVE_KEYS:
+                kept[key] = sub_value
+                continue
+            pruned = _prune_to_secret_keys(sub_value)
+            if pruned is not None:
+                kept[key] = pruned
+        return kept or None
+    if isinstance(value, list):
+        if any(_prune_to_secret_keys(item) is not None for item in value):
+            return value
+        return None
+    return None
+
+
+def _contains_redacted_secret(value: Any) -> bool:
+    """Return whether a structure contains a persisted redacted secret leaf."""
+    if isinstance(value, dict):
+        return any(
+            (
+                isinstance(key, str)
+                and key.lower() in SENSITIVE_KEYS
+                and child == _REDACTION_SENTINEL
+            )
+            or _contains_redacted_secret(child)
+            for key, child in value.items()
+        )
+    if isinstance(value, list):
+        return any(_contains_redacted_secret(child) for child in value)
+    return False
+
+
+def _stable_list_identity(entry: Any, key: str) -> str | None:
+    """Return a usable non-secret list-entry identity, if one is present."""
+    if not isinstance(entry, dict):
+        return None
+    value = entry.get(key)
+    return value if isinstance(value, str) and value else None
+
+
+def _nonsecret_structure(value: Any) -> Any:
+    """Copy a value's non-secret structure for conservative list matching."""
+    if isinstance(value, dict):
+        return {
+            key: _nonsecret_structure(child)
+            for key, child in value.items()
+            if not (isinstance(key, str) and key.lower() in SENSITIVE_KEYS)
+        }
+    if isinstance(value, list):
+        return [_nonsecret_structure(child) for child in value]
+    return value
+
+
+def _matching_live_list_entry(
+    persisted_entry: Any, persisted: list[Any], live: list[Any]
+) -> tuple[Any | None, str | None]:
+    """Find one unambiguous live counterpart without relying on list position."""
+    if not isinstance(persisted_entry, dict):
+        return None, "entry is not a mapping"
+
+    identity_failures: list[str] = []
+    for identity_key in ("id", "name"):
+        identity = _stable_list_identity(persisted_entry, identity_key)
+        if identity is None:
+            continue
+        persisted_count = sum(
+            _stable_list_identity(entry, identity_key) == identity
+            for entry in persisted
+        )
+        matches = [
+            entry
+            for entry in live
+            if _stable_list_identity(entry, identity_key) == identity
+        ]
+        if persisted_count == 1 and len(matches) == 1:
+            return matches[0], None
+        if persisted_count > 1 or len(matches) > 1:
+            identity_failures.append(f"ambiguous {identity_key}")
+        else:
+            identity_failures.append(f"missing {identity_key}")
+
+    # A structural comparison is safe only for an entirely identity-less list:
+    # an id/name mismatch is evidence that these entries are not interchangeable.
+    has_any_identity = any(
+        _stable_list_identity(entry, identity_key) is not None
+        for entry in [*persisted, *live]
+        for identity_key in ("id", "name")
+    )
+    if identity_failures:
+        return None, identity_failures[0]
+    if has_any_identity:
+        return None, "missing stable identity"
+
+    matches = [
+        entry
+        for entry in live
+        if _nonsecret_structure(entry) == _nonsecret_structure(persisted_entry)
+    ]
+    if len(matches) == 1:
+        return matches[0], None
+    if len(matches) > 1:
+        return None, "ambiguous non-secret structure"
+    return None, "no matching non-secret structure"
+
+
+def restore_redacted_secret_values(persisted: Any, live: Any) -> Any:
+    """Copy ``persisted``, replacing only matching redacted secret leaves.
+
+    Resuming a child starts with its redacted persisted mount plan, not a new
+    bundle plan.  A normal deep merge is therefore wrong: it lets current
+    settings rewrite unrelated child routing and module settings.  This small
+    inverse of redaction preserves the persisted shape and only restores a
+    value when all of these are true:
+
+    * the persisted value is exactly the session-store redaction sentinel;
+    * its key is in core's authoritative ``SENSITIVE_KEYS`` set; and
+    * the same key exists at the same path in usable live configuration.
+
+    Lists are never extended or replaced. Entries are matched by a unique
+    non-secret ``id`` or ``name``; identity-less lists must have exactly one
+    matching non-secret structure. This deliberately preserves a child's list
+    order, entries, and any child-specific unredacted credentials without
+    assigning a credential from a reordered live list to the wrong URL.
+    """
+    if isinstance(persisted, dict):
+        result = copy.deepcopy(persisted)
+        live_dict = live if isinstance(live, dict) else {}
+        for key, value in persisted.items():
+            live_value = live_dict.get(key)
+            if (
+                isinstance(key, str)
+                and key.lower() in SENSITIVE_KEYS
+                and value == _REDACTION_SENTINEL
+                and live_value not in (None, "", _REDACTION_SENTINEL)
+            ):
+                result[key] = copy.deepcopy(live_value)
+            elif isinstance(value, (dict, list)) and isinstance(
+                live_value, type(value)
+            ):
+                result[key] = restore_redacted_secret_values(value, live_value)
+        return result
+    if isinstance(persisted, list):
+        result = copy.deepcopy(persisted)
+        if not isinstance(live, list):
+            return result
+        for index, value in enumerate(persisted):
+            if not isinstance(value, (dict, list)):
+                continue
+            live_value, _ = _matching_live_list_entry(value, persisted, live)
+            if live_value is not None and isinstance(live_value, type(value)):
+                result[index] = restore_redacted_secret_values(value, live_value)
+        return result
+    return copy.deepcopy(persisted)
+
+
+def narrow_overrides_to_secrets(
+    overrides: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Reduce settings overrides to their secret-bearing config keys only.
+
+    WHY THIS EXISTS (model_performance-rc0 / -n1i)
+    ---------------------------------------------
+    ``resume_sub_session`` re-applies live ``settings.yaml`` provider
+    overrides onto a resumed sub-session's PERSISTED mount plan, for one
+    stated reason: on-disk metadata has its secrets redacted, so a resumed
+    session would otherwise send ``Bearer [REDACTED]``.
+
+    But the merge it used was the full one (``merge_module_items`` ->
+    ``deep_merge``, "overlay winning conflicts"), so EVERY settings key --
+    not just the secrets -- was re-imposed on the child's own plan.  The
+    load-bearing casualty is ``config.priority``: a sub-session spawned with
+    ``model_role``/``provider_preferences`` carries ``priority: 0`` on the
+    promoted provider, and the settings priority overwrote it.  The resumed
+    leg then silently re-resolved to whatever sits at settings priority 0.
+    Measured across a 2,078-session archive: 39 of 66 delegate resumes
+    changed model across the boundary, 37 of them cheap -> expensive, every
+    one reporting ``basis: "priority"`` on both sides (i.e. not a fallback --
+    a wipe).  Root sessions were untouched (0 of 179), exactly as the
+    mechanism predicts: a root plan has no promotion to lose.
+
+    ``priority`` is not a secret.  Narrowing the override to the keys that
+    were actually redacted restores the credential *without* handing settings
+    a second, unintended vote on provider resolution.
+
+    Identity keys (``module``, ``id``) are carried through so the override
+    still matches its target entry; every other top-level key is dropped, so
+    a settings override cannot rewrite ``source`` or any sibling field at
+    resume time either.
+
+    NOTE ON SCOPE: this is for the RESUME refresh only.  Root/fresh config
+    assembly (``resolve_bundle_config``) still merges overrides in full --
+    there the settings ARE the intended source of truth, and there is no
+    persisted child promotion to protect.
+
+    Args:
+        overrides: Settings override entries (``{module, id?, config}``).
+
+    Returns:
+        A new list holding only entries that carry at least one secret, each
+        narrowed to its secret-bearing config keys. Entries without secrets
+        are dropped entirely (they have nothing to restore).
+    """
+    narrowed: list[dict[str, Any]] = []
+    for override in overrides or []:
+        if not isinstance(override, dict) or "module" not in override:
+            continue
+        config = override.get("config")
+        if not isinstance(config, dict):
+            continue
+        secret_config = _prune_to_secret_keys(config)
+        if not secret_config:
+            continue
+        entry: dict[str, Any] = {
+            "module": override["module"],
+            "config": secret_config,
+        }
+        if override.get("id"):
+            entry["id"] = override["id"]
+        narrowed.append(entry)
+    return narrowed
+
+
+def _routing_hook_source() -> str:
+    """Canonical source URI for the ``hooks-routing`` module.
+
+    Derived from the routing-matrix bundle's registered remote so the CLI has
+    exactly one place that knows where that bundle lives (``amplifier routing``
+    and ``amplifier update`` read the same entry). The ``#subdirectory``
+    fragment mirrors the bundle's own ``behaviors/routing.yaml``.
+    """
+    remote = str(WELL_KNOWN_BUNDLES["routing-matrix"]["remote"])
+    return f"{remote}#subdirectory=modules/hooks-routing"
+
+
+def _bundle_declares_hook(hooks: Any, module_id: str) -> bool:
+    """True when *hooks* (a bundle's hooks list, possibly absent) names *module_id*."""
+    if not isinstance(hooks, list):
+        return False
+    return any(isinstance(h, dict) and h.get("module") == module_id for h in hooks)
 
 
 def _apply_hook_overrides(
@@ -626,6 +1279,9 @@ def _apply_tool_overrides(
     Permission fields (allowed_write_paths, allowed_read_paths) are UNIONED
     rather than replaced, so session-scoped paths ADD to bundle defaults.
 
+    Operator tool-filesystem write permissions also extend declared
+    tool-apply-patch entries, without copying other filesystem configuration.
+
     Policy: Current working directory (".") is always included in allowed_write_paths
     for tool-filesystem, ensuring users can always write within their project.
     """
@@ -663,7 +1319,71 @@ def _apply_tool_overrides(
         ):
             result.append(override)
 
+    result = _share_filesystem_write_permissions(
+        result, override_map.get("tool-filesystem", {})
+    )
     return _ensure_cli_tool_policies(result)
+
+
+def _share_filesystem_write_permissions(
+    tools: list[dict[str, Any]], filesystem_override: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Share operator write paths, deferring patch default scope until mount."""
+    filesystem_config = filesystem_override.get("config") or {}
+    if not isinstance(filesystem_config, dict):
+        return tools
+    # Validate the whole shared policy before applying any grants. Ignoring a
+    # malformed deny list could otherwise leave its matching grant unrestricted.
+    for field in ("allowed_write_paths", "denied_write_paths"):
+        if field in filesystem_config:
+            paths = filesystem_config[field]
+            # The filesystem consumer treats null denies as no explicit denials.
+            # Preserve that contract without passing null to the patch module.
+            if field == "denied_write_paths" and paths is None:
+                continue
+            if not isinstance(paths, list) or any(
+                not isinstance(path, str) for path in paths
+            ):
+                raise ValueError(
+                    f"tool-filesystem {field} must be a list of path strings"
+                )
+    shared = {
+        field: paths
+        for field in ("allowed_write_paths", "denied_write_paths")
+        if (paths := filesystem_config.get(field))
+    }
+    if not shared:
+        return tools
+
+    result = []
+    for tool in tools:
+        if isinstance(tool, dict) and tool.get("module") == "tool-apply-patch":
+            tool = tool.copy()
+            config = (tool.get("config") or {}).copy()
+            for field in (
+                "allowed_write_paths",
+                "denied_write_paths",
+                "additional_allowed_write_paths",
+            ):
+                if field in config:
+                    paths = config[field]
+                    if not isinstance(paths, list) or any(
+                        not isinstance(path, str) for path in paths
+                    ):
+                        raise ValueError(
+                            f"tool-apply-patch {field} must be a list of path strings"
+                        )
+                    config[field] = paths.copy()
+            for field, shared_paths in shared.items():
+                if field == "allowed_write_paths":
+                    # The module knows each session's working directory at mount.
+                    # Do not freeze an omitted allowlist or expand explicit [] here.
+                    field = "additional_allowed_write_paths"
+                paths = config.get(field, [])
+                config[field] = list(dict.fromkeys([*paths, *shared_paths]))
+            tool["config"] = config
+        result.append(tool)
+    return result
 
 
 def _ensure_cli_tool_policies(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -707,7 +1427,7 @@ def _ensure_cwd_in_write_paths(tools: list[dict[str, Any]]) -> list[dict[str, An
 
 
 def _ensure_default_skills_dirs(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Ensure workspace and user skill directories are in tool-skills config.
+    """Ensure workspace, user, and packaged skill directories are in tool-skills config.
 
     This is a CLI policy decision: .amplifier/skills/ (workspace) and
     ~/.amplifier/skills/ (user) follow the same project-first, user-second
@@ -715,13 +1435,44 @@ def _ensure_default_skills_dirs(tools: list[dict[str, Any]]) -> list[dict[str, A
     configure explicit remote skill sources, the module's get_default_skills_dirs()
     fallback is bypassed and workspace skills become invisible.
 
+    The same two scopes are also scanned under .agents/skills/, the
+    cross-tool location other agent CLIs install user- and project-scoped
+    skills into. Which directories a CLI session scans is app-layer policy,
+    so it is decided here rather than in the tool-skills module. Within each
+    scope the .amplifier/ path is listed first: discovery is
+    first-match-wins, so on a name collision the Amplifier-native skill wins.
+
+    AMPLIFIER_SKILLS_DIR, when set, is prepended ahead of every configured
+    source. The module's get_default_skills_dirs() treats it as the
+    highest-priority override, but that function is only reached when
+    config.skills is empty -- which never happens under this CLI, because the
+    skills behavior always configures a curated source and this function
+    always appends to it. Honouring the variable here is what makes the
+    documented override behave as documented.
+
+    Also appends the CLI's own packaged skills directory
+    (amplifier_app_cli/data/skills/), resolved from the installed package's
+    location on disk -- never a git URI. This keeps packaged skills
+    version-locked to the installed CLI wheel: a user pinned to CLI v0.1.1
+    gets the skill assets that shipped in v0.1.1, not whatever is on a
+    branch tip.
+
     Args:
         tools: List of tool configurations
 
     Returns:
-        Tools with workspace and user skill dirs in tool-skills's config.skills
+        Tools with override, workspace, user, and packaged skill dirs in
+        tool-skills's config.skills
     """
-    default_paths = [".amplifier/skills", "~/.amplifier/skills"]
+    packaged_skills_dir = Path(__file__).parent.parent / "data" / "skills"
+    default_paths = [
+        ".amplifier/skills",
+        ".agents/skills",
+        "~/.amplifier/skills",
+        "~/.agents/skills",
+        str(packaged_skills_dir),
+    ]
+    override_dir = os.environ.get("AMPLIFIER_SKILLS_DIR")
 
     result = []
     for tool in tools:
@@ -729,6 +1480,8 @@ def _ensure_default_skills_dirs(tools: list[dict[str, Any]]) -> list[dict[str, A
             tool = tool.copy()
             config = (tool.get("config") or {}).copy()
             skills = list(config.get("skills", []))
+            if override_dir and override_dir not in skills:
+                skills.insert(0, override_dir)
             for path in default_paths:
                 if path not in skills:
                     skills.append(path)
@@ -812,27 +1565,114 @@ def _merge_module_lists(
     return result
 
 
-ENV_PATTERN = re.compile(r"\$\{([^}:]+)(?::([^}]*))?}")
+async def _validate_provider_credentials(
+    providers: list[Any],
+    *,
+    prepared_resolver: Any,
+    configured_sources: dict[str, Any] | None = None,
+) -> None:
+    """Fail loudly, before session mount, when a provider instance's
+    configured credential placeholder resolves to nothing.
 
+    Why this exists: ``expand_env_vars`` treats an unset ``${VAR}``
+    as an empty string. Several provider modules treat an empty/absent
+    ``api_key`` config value as "not configured" and fall back to their own
+    canonical ambient env var (e.g. ``OPENAI_API_KEY``). For a *separate*
+    per-instance credential binding left unset for runtime injection (see
+    the reuse-or-separate wizard flow in ``commands/provider.py`` /
+    ``provider_config_utils.py``, design doc §5.2), that fallback silently
+    routes the instance through a *different* account's key -- exactly the
+    wrong-account failure the reuse-or-separate flow exists to prevent.
+    Raising here turns that into a clear, actionable error at session start
+    instead of a silent cross-account credential mixup.
 
-def expand_env_vars(config: dict[str, Any]) -> dict[str, Any]:
-    """Expand ${VAR} references within configuration values."""
+    Only enforced for fields the provider declares as
+    ``field_type == "secret"`` AND ``required`` (default True): optional /
+    keyless secrets (e.g. a local Chat Completions server with no API key)
+    are intentionally left alone, and a placeholder with an inline
+    ``${VAR:-default}`` default is also left alone (the default already
+    covers "unset").
 
-    def replace_value(value: Any) -> Any:
-        if isinstance(value, str):
-            return ENV_PATTERN.sub(_replace_match, value)
-        if isinstance(value, dict):
-            return {k: replace_value(v) for k, v in value.items()}
-        if isinstance(value, list):
-            return [replace_value(item) for item in value]
-        return value
+    Metadata is loaded only after a configured value is found to be a bare,
+    unset placeholder, so normal literal/set/default/empty configurations do
+    not eagerly import providers. An explicit provider source is resolved
+    through the prepared bundle's lazy resolver and its metadata must come
+    from that exact activated root. That fail-closed boundary prevents an
+    ambient installed provider from standing in for the configured source.
+    The effective source mapping passed to bundle preparation is also honored,
+    so module and override source configuration has the same boundary.
+    Without a source, metadata lookup retains the historical fail-soft
+    behavior: unavailable metadata skips validation for that entry.
+    """
+    for entry in providers:
+        if not isinstance(entry, dict):
+            continue
+        module_id = entry.get("module")
+        config = entry.get("config")
+        if not isinstance(module_id, str) or not isinstance(config, dict):
+            continue
 
-    def _replace_match(match: re.Match[str]) -> str:
-        var_name = match.group(1)
-        default = match.group(2)
-        return os.environ.get(var_name, default if default is not None else "")
+        has_unset_placeholder = any(
+            isinstance(value, str)
+            and (match := ENV_PATTERN.fullmatch(value)) is not None
+            and match.group(2) is None
+            and not os.environ.get(match.group(1))
+            for value in config.values()
+        )
+        if not has_unset_placeholder:
+            continue
 
-    return replace_value(config)
+        source_hint = (configured_sources or {}).get(module_id) or entry.get("source")
+        if source_hint:
+            label = entry.get("id") or module_id
+            try:
+                source = await prepared_resolver.async_resolve(
+                    module_id, source_hint=source_hint
+                )
+                info = get_provider_info(module_id, source_path=source.resolve())
+                if not info:
+                    raise RuntimeError("provider metadata is unavailable")
+            except Exception as exc:
+                raise ValueError(
+                    f"Could not load configured provider source for '{label}' "
+                    "while validating credentials. Check the configured module "
+                    "source before starting the session."
+                ) from exc
+        else:
+            info = get_provider_info(module_id)
+        if not info:
+            continue
+
+        for field in info.get("config_fields") or []:
+            if not isinstance(field, dict) or field.get("field_type") != "secret":
+                continue
+            if not field.get("required", True):
+                continue
+
+            field_id = field.get("id")
+            if not field_id:
+                continue
+            raw_value = config.get(field_id)
+            if not isinstance(raw_value, str):
+                continue
+
+            match = ENV_PATTERN.fullmatch(raw_value)
+            if not match:
+                continue
+            var_name, default = match.group(1), match.group(2)
+            if default is not None:
+                # An inline default already covers "unset" -- not our concern.
+                continue
+            if os.environ.get(var_name):
+                continue
+
+            label = entry.get("id") or module_id
+            raise ValueError(
+                f"Credential environment variable {var_name} for provider "
+                f"'{label}' is not set. Set it before starting the "
+                f"session; Amplifier will not fall back to another "
+                f"provider's credential."
+            )
 
 
 def inject_user_providers(config: dict, prepared_bundle: "PreparedBundle") -> None:
@@ -878,6 +1718,19 @@ def _format_progress(action: str, detail: str) -> str:
     return labels.get(action, f"{action}: {detail}")
 
 
+def _build_imagegen_behaviors() -> list[str]:
+    """Return the portable image behavior, never its selectable root.
+
+    Provider selection, paid-call policy and image lifecycle stay in the
+    external capability. Ordinary tool overrides and SessionConfigurator's
+    saved disable controls remain authoritative; no image-only settings UI
+    or snapshot/resume injection belongs here.
+    """
+    return [
+        "git+https://github.com/microsoft/amplifier-bundle-imagegen@main#subdirectory=behaviors/imagegen.yaml",
+    ]
+
+
 def _build_modes_behaviors() -> list[str]:
     """Return modes behavior URIs for composition.
 
@@ -893,6 +1746,192 @@ def _build_modes_behaviors() -> list[str]:
     ]
 
 
+def _build_skills_behaviors() -> list[str]:
+    """Return the skills behavior URI for composition.
+
+    Always composes amplifier-bundle-skills' tool-skills module + curated
+    Microsoft skills collection + visibility config + context instructions,
+    regardless of which base bundle the user selected. This guarantees a
+    tool-skills entry always exists in the final merged tools list, so
+    _ensure_default_skills_dirs() always has an entry to append the CLI's own
+    packaged skills dir onto -- previously that depended on incidentally
+    getting tool-skills from whatever other bundle (e.g. foundation) the user
+    happened to compose.
+    """
+    return [
+        # Only the behavior, NOT the root bundle.md (which would pull foundation
+        # and could clobber the user's system prompt -- same reasoning as
+        # _build_modes_behaviors / _build_app_cli_behaviors).
+        "git+https://github.com/microsoft/amplifier-bundle-skills@main#subdirectory=behaviors/skills.yaml",
+    ]
+
+
+ROUTING_BEHAVIOR_SUBDIRECTORY = "behaviors/routing.yaml"
+
+
+def _build_routing_behaviors(app_settings: AppSettings) -> list[str]:
+    """Return the routing behavior URI for composition.
+
+    Routing is app-level policy: this CLI ships `amplifier routing show/use/
+    create/manage` and `amplifier init`'s routing panel, so the hook those
+    commands describe must be in every session this CLI starts -- regardless
+    of which base bundle the user selected -- or the UX lies. Measured
+    2026-09-07 on the DEFAULT bundle (`anchors`, which did not include
+    routing-matrix): `routing show` printed "balanced ... <- active" for every
+    role while `delegate:agent_spawned` carried `provider_preferences: null`
+    and sub-agents ran on the parent's model. Same reasoning as
+    _build_skills_behaviors / _build_wayfinder_behaviors, same shape.
+
+    Only the behavior file, NOT the bundle's root bundle.md (which would pull
+    in whatever it includes and could clobber the user's system prompt).
+
+    SWAPPING THE IMPLEMENTATION: `sources.bundles["routing-matrix"]` -- the
+    same `amplifier source add` vocabulary used to redirect any bundle -- is
+    consulted FIRST, so a user who prefers a fork composes that fork here
+    instead of the well-known bundle, and exactly one routing hook is ever
+    composed. The override is a bundle root; the behavior subdirectory is
+    appended the same way the well-known one is. Without an override, the URI
+    is derived from WELL_KNOWN_BUNDLES so the CLI has exactly one place that
+    knows where routing-matrix lives (`amplifier routing`, `amplifier update`
+    and `_routing_hook_source` read the same entry).
+
+    Bases that already include routing-matrix (`foundation`, and `anchors`
+    since amplifier-foundation#374) are unaffected: compose dedupes hooks by
+    module id, so they mount exactly one hooks-routing either way.
+    """
+    # SECURITY: trusted_only=True — sources.bundles["routing-matrix"] redirects a
+    # bundle composed onto every session, so a cloned folder must not supply it.
+    override = app_settings.get_bundle_sources(trusted_only=True).get("routing-matrix")
+    root = override or str(WELL_KNOWN_BUNDLES["routing-matrix"]["remote"])
+    return [f"{root}#subdirectory={ROUTING_BEHAVIOR_SUBDIRECTORY}"]
+
+
+def _build_wayfinder_behaviors() -> list[str]:
+    """Return the wayfinder behavior URI for composition.
+
+    Wayfinder is an in-session guidance channel: it surfaces one authored,
+    curated tip per session and offers capabilities the user already has,
+    always behind an explicit propose -> show -> ack -> act gate. Composed on
+    every session so the PUBLIC channel reaches every user by default --
+    previously it only reached users who had added an internal app bundle
+    (made-support) that happened to bring it.
+
+    Only the PUBLIC behavior is composed here. Internal/team content packs
+    (e.g. amplifier-online) are NOT included: they ride separately through
+    made-support's own hooks-wayfinder ``content_sources`` config, which
+    composes AFTER app bundles and deep-merges its extra content source onto
+    this hook -- so nothing internal leaks into the public default.
+    """
+    return [
+        # Only the behavior, NOT the root bundle.md (which would pull foundation
+        # and could clobber the user's system prompt -- same reasoning as
+        # _build_modes_behaviors / _build_skills_behaviors).
+        "git+https://github.com/microsoft/amplifier-bundle-wayfinder@main#subdirectory=behaviors/wayfinder.yaml",
+    ]
+
+
+# The app-cli bundle overlay lives at the REPO ROOT (bundle.md, behaviors/,
+# agents/, context/, docs/), matching how amplifier, amplifier-core, and
+# amplifier-foundation lay out their overlays.
+#
+# Those repos are cloned into ~/.amplifier/cache, so their repo-root dirs are
+# on disk at runtime. This repo is not -- it installs from a wheel -- so
+# pyproject.toml force-includes the same tree into the wheel under
+# `amplifier_app_cli/_bundle/`. Both layouts are therefore possible at
+# runtime, and _find_app_cli_bundle_root() resolves whichever is present.
+_APP_CLI_PACKAGE_DIR = Path(__file__).parent.parent
+_APP_CLI_BEHAVIOR_RELPATH = "behaviors/cli-expertise.yaml"
+
+
+def _find_app_cli_bundle_root() -> Path | None:
+    """Locate the app-cli bundle root for this install.
+
+    Two supported layouts, checked in order:
+
+    1. ``<package>/_bundle/`` -- installed wheel (force-included by
+       pyproject.toml). Checked first: when present it is authoritative.
+    2. ``<package>/..`` -- the repo root in a dev checkout / editable install,
+       where ``behaviors/`` sits beside ``amplifier_app_cli/``.
+
+    Probing for the behavior file itself (not just the directory) means a
+    half-populated tree is treated as missing rather than silently yielding
+    an unloadable URI.
+
+    Returns:
+        Bundle root directory, or None if neither layout is present.
+    """
+    for candidate in (_APP_CLI_PACKAGE_DIR / "_bundle", _APP_CLI_PACKAGE_DIR.parent):
+        if (candidate / _APP_CLI_BEHAVIOR_RELPATH).is_file():
+            return candidate
+    return None
+
+
+def _build_app_cli_behaviors() -> list[str]:
+    """Return the CLI self-expertise behavior URI for composition.
+
+    This wires up ``app-cli:cli-expert`` -- the expert consultant on the CLI
+    application itself (provider pinning, slash commands, sessions, context
+    loading, output formats, spawn precedence) -- plus a thin always-on
+    awareness pointer telling the root session to delegate CLI questions
+    rather than answer them from memory.
+
+    Two deliberate choices, both load-bearing:
+
+    1. **Sourced from disk, never a git URI.** The path is computed from this
+       package's own location, exactly as ``_ensure_default_skills_dirs()``
+       does for packaged skills. A CLI expert pinned at ``@main`` could
+       document flags the installed CLI does not have; resolving in-package
+       makes that version skew structurally impossible.
+
+    2. **Only the behavior, never the root ``bundle.md``.** ``Bundle.compose()``
+       replaces the instruction whenever the composed bundle has a non-empty
+       markdown body (foundation ``_dataclass.py``: ``if other.instruction:
+       result.instruction = other.instruction``). ``bundle.md`` has a body;
+       the behavior YAML does not. Composing the root bundle here would
+       silently clobber the user's system prompt.
+
+    The ``file://`` scheme is required -- ``parse_uri()`` only extracts the
+    ``#subdirectory=`` fragment for ``file://`` URIs. A bare absolute path
+    with a fragment is parsed as a single literal path and fails to resolve.
+
+    Returns:
+        Single-element list with the behavior URI.
+
+    Raises:
+        RuntimeError: If the bundle overlay is missing from this install.
+            This is deliberately fatal rather than a warning-and-skip. The
+            behavior composition loop in
+            ``lib/bundle_loader/prepare.py`` catches per-behavior load
+            failures and continues, so a bad URI returned from here would be
+            swallowed and the expert would silently vanish -- exactly the
+            failure mode that is hardest to notice and worst to ship. A
+            missing overlay means the wheel was built without the
+            ``force-include`` block in pyproject.toml, which is a packaging
+            regression that should surface on the first run, not in a bug
+            report six weeks later.
+    """
+    bundle_root = _find_app_cli_bundle_root()
+    if bundle_root is None:
+        searched = " and ".join(
+            str(candidate / _APP_CLI_BEHAVIOR_RELPATH)
+            for candidate in (
+                _APP_CLI_PACKAGE_DIR / "_bundle",
+                _APP_CLI_PACKAGE_DIR.parent,
+            )
+        )
+        raise RuntimeError(
+            "amplifier-app-cli is missing its bundle overlay "
+            f"({_APP_CLI_BEHAVIOR_RELPATH}). Searched: {searched}. "
+            "This install cannot provide the app-cli:cli-expert agent. "
+            "If this is a built wheel, the [tool.hatch.build.targets.wheel."
+            "force-include] block in pyproject.toml is missing or wrong; "
+            "if this is a source checkout, the repo-root behaviors/ "
+            "directory is absent."
+        )
+
+    return [f"file://{bundle_root}#subdirectory={_APP_CLI_BEHAVIOR_RELPATH}"]
+
+
 def _build_notification_behaviors(flags: NotificationFlags) -> list[str]:
     """Build list of notification behavior URIs based on resolved flags.
 
@@ -906,6 +1945,32 @@ def _build_notification_behaviors(flags: NotificationFlags) -> list[str]:
     sibling consumer ``AppSettings.get_notification_hook_overrides()`` reads
     the same flags, so the two paths cannot drift apart on defaults.
 
+    Only the behaviors, NEVER the root ``bundle.md`` — same reasoning as
+    ``_build_modes_behaviors`` / ``_build_skills_behaviors`` /
+    ``_build_wayfinder_behaviors`` / ``_build_app_cli_behaviors``, all of
+    which already compose behavior-only URIs. notify's root ``bundle.md``
+    carries an 82-line README body, and ``Bundle.compose()`` replaces the
+    instruction whenever the composed bundle has a non-empty markdown body.
+
+    The root URI used to be composed here anyway, as "a minimal marker …
+    ensures the bundle gets cached with proper SHA metadata (fixes the
+    'unknown' version issue during `amplifier update`)". It is not needed
+    for that, and it never was: ``GitSourceHandler._get_cache_path()`` keys
+    the clone on ``sha256("<git_url>@<ref>")``, which does NOT include the
+    ``#subdirectory=`` fragment. Fetching a behavior URI therefore populates
+    the exact same cache entry that ``amplifier update``'s status check for
+    the ROOT URI reads (``update.py::_check_bundle_uri`` →
+    ``GitSourceHandler.get_status``, resolving "notify" through
+    ``WELL_KNOWN_BUNDLES``). Measured on the real repo in an isolated
+    ``AMPLIFIER_HOME``: with only the two behavior URIs fetched and the root
+    never composed, ``amplifier update --check-only`` reports notify at
+    ``7f5ff46``, not ``unknown``.
+
+    That invariant is pinned by
+    ``tests/test_notify_behaviors_not_root.py`` so a future
+    fragment-sensitive cache key in amplifier-foundation fails loudly here
+    instead of silently reintroducing the "unknown" version.
+
     Args:
         flags: Resolved notification enablement.
 
@@ -917,12 +1982,6 @@ def _build_notification_behaviors(flags: NotificationFlags) -> list[str]:
         return []
 
     behaviors: list[str] = []
-
-    # Root bundle first — a minimal marker that just identifies the repo
-    # and ensures the bundle gets cached with proper SHA metadata (fixes
-    # the "unknown" version issue during `amplifier update`). The actual
-    # functionality comes from the subdirectory behaviors below.
-    behaviors.append("git+https://github.com/microsoft/amplifier-bundle-notify@main")
 
     if flags.desktop_enabled:
         behaviors.append(
@@ -954,7 +2013,7 @@ async def resolve_config_async(
     Use resolve_config() for synchronous contexts (e.g., click commands).
 
     Args:
-        bundle_name: Bundle to load (defaults to 'foundation' if not specified)
+        bundle_name: Bundle to load (defaults to 'anchors-amp-dev' if not specified)
         app_settings: Application settings
         console: Optional console for output
         session_id: Optional session ID for session-scoped tool overrides
@@ -977,7 +2036,7 @@ async def resolve_config_async(
         )
         return config_data, prepared_bundle
     else:
-        default_bundle = "foundation"
+        default_bundle = DEFAULT_BUNDLE
         if console:
             console.print(
                 f"[dim]No bundle specified, using default: {default_bundle}[/dim]"
@@ -1006,7 +2065,7 @@ def resolve_config(
     For async contexts, use resolve_config_async() directly.
 
     Args:
-        bundle_name: Bundle to load (defaults to 'foundation' if not specified)
+        bundle_name: Bundle to load (defaults to 'anchors-amp-dev' if not specified)
         app_settings: Application settings
         console: Optional console for output
         session_id: Optional session ID for session-scoped tool overrides

@@ -5,6 +5,7 @@ import logging
 import click
 from rich.console import Console
 from rich.prompt import Confirm
+from rich.prompt import InvalidResponse
 from rich.prompt import Prompt
 from rich.table import Table
 
@@ -18,8 +19,12 @@ from ..ui.scope import (
 )
 from ..provider_config_utils import configure_provider
 from ..provider_manager import ProviderManager
-from ..provider_env_detect import detect_provider_from_env
+from ..provider_env_detect import (
+    CredentialedProviderModuleMissingError,
+    detect_provider_from_env,
+)
 from ..provider_sources import install_known_providers
+from ..utils.error_format import escape_markup
 from .routing import _discover_matrix_files
 from .routing import _get_configured_provider_types
 from .routing import _load_all_matrices
@@ -47,35 +52,51 @@ def _is_provider_module_installed(provider_id: str) -> bool:
     Returns:
         True if the module can be imported, False otherwise
     """
-    import importlib
-    import importlib.metadata
+    from ..provider_sources import is_provider_module_installed
 
-    # Normalize to full module ID
-    module_id = (
-        provider_id
-        if provider_id.startswith("provider-")
-        else f"provider-{provider_id}"
-    )
+    return is_provider_module_installed(provider_id)
 
-    # Try entry point first (most reliable for properly installed modules)
+
+def _configured_provider_modules(
+    config: AppSettings, active_module_id: str
+) -> list[str]:
+    """Ordered unique provider module IDs configured in settings.
+
+    The active provider is always first: it is configured by definition, and
+    check_first_run()'s return value is driven by it.
+
+    Reads `config.providers` via the same accessor the rest of the install path
+    uses (`provider_sources.get_effective_provider_sources()` reads it too), so
+    install time and this check agree on what "configured" means. Malformed
+    entries are skipped rather than raised on - a hand-edited settings.yaml
+    must never prevent Amplifier from booting.
+
+    Args:
+        config: Config manager (AppSettings) to read configured providers from
+        active_module_id: Module ID of the currently active provider
+
+    Returns:
+        Ordered list of unique provider module IDs, active provider first
+    """
+    modules = [active_module_id]
+
     try:
-        eps = importlib.metadata.entry_points(group="amplifier.modules")
-        for ep in eps:
-            if ep.name == module_id:
-                # Entry point exists - module is installed
-                return True
-    except Exception:
-        pass
+        configured = config.get_provider_overrides()
+    except Exception as e:  # pragma: no cover - defensive, settings are best-effort
+        logger.debug(f"Could not read configured providers: {e}")
+        return modules
 
-    # Fall back to direct import check
-    try:
-        # Convert provider ID to Python module name
-        provider_name = module_id.replace("provider-", "")
-        module_name = f"amplifier_module_provider_{provider_name.replace('-', '_')}"
-        importlib.import_module(module_name)
-        return True
-    except ImportError:
-        return False
+    if not isinstance(configured, list):
+        return modules
+
+    for entry in configured:
+        if not isinstance(entry, dict):
+            continue
+        module_id = entry.get("module")
+        if module_id and module_id not in modules:
+            modules.append(module_id)
+
+    return modules
 
 
 def check_first_run() -> bool:
@@ -95,10 +116,22 @@ def check_first_run() -> bool:
     2. No surprise defaults that may not match bundle requirements
     3. Clear error path when nothing is configured
 
-    If a provider is configured but its module is missing (post-update scenario where
+    If ANY configured provider's module is missing (post-update scenario where
     `amplifier update` wiped the venv), this function will automatically reinstall
     all known provider modules without user interaction. We install ALL providers
     (not just the configured one) because bundles may include multiple providers.
+
+    The repair is gated on every configured module, not just the active one:
+    `amplifier update` and `amplifier reset` install no providers themselves, so
+    this is the single funnel for update, reset, and fresh install. Gating on the
+    active provider alone would leave a hole - if the active provider happens to
+    be installed but another configured provider is missing (a transient install
+    failure, a hand-edited settings.yaml, a single-provider `amplifier provider
+    install`), no boot would ever repair it.
+
+    Return value stays driven by the ACTIVE provider only: True means "push the
+    user into the add-a-provider prompt", which a non-active provider failing to
+    install must never trigger.
     """
     config = create_config_manager()
     provider_mgr = ProviderManager(config)
@@ -117,40 +150,130 @@ def check_first_run() -> bool:
         )
         return True
 
-    # Provider is configured - check if its module is actually installed
-    module_installed = _is_provider_module_installed(current_provider.module_id)
+    # Provider is configured - check whether EVERY configured module is installed.
+    # This is a find_spec per configured module: no subprocess, no network.
+    configured_modules = _configured_provider_modules(
+        config, current_provider.module_id
+    )
+    missing = [m for m in configured_modules if not _is_provider_module_installed(m)]
     logger.debug(
         f"check_first_run: provider={current_provider.module_id}, "
-        f"module_installed={module_installed}"
+        f"configured_modules={configured_modules}, missing={missing}"
     )
 
-    if not module_installed:
-        # Post-update scenario: settings exist but provider modules were wiped
-        # Auto-fix by reinstalling ALL known providers (bundles may need multiple)
+    if missing:
+        # Post-update scenario: settings exist but provider modules were wiped.
+        # `amplifier update`/`amplifier reset` wipe the whole tool venv, not just
+        # the active provider's module, so we must reinstall ALL known provider
+        # modules here, not just the configured one -- otherwise every other
+        # provider instance the user has configured silently fails to mount.
+        # This is safe: install_known_providers(force=False) skips any provider
+        # that is already installed, so it never overwrites a working/pinned
+        # install -- it only repairs what's genuinely missing.
         logger.info(
-            f"Provider {current_provider.module_id} is configured but module not installed. "
-            "Auto-installing providers (this can happen after 'amplifier update')..."
+            f"Configured provider modules not installed: {', '.join(missing)}. "
+            "Auto-installing all known providers (this can happen after 'amplifier update')..."
         )
         console.print("[dim]Installing provider modules...[/dim]")
 
         installed = install_known_providers(config, console, verbose=True)
-        if installed:
-            # Successfully reinstalled - no need for full init
+
+        # A configured provider whose module is neither a known provider nor
+        # carries a `source:` cannot be repaired here. Say so and move on --
+        # blocking would trap the user in the init prompt on every boot.
+        still_missing = [m for m in missing if m not in installed]
+        if still_missing:
+            logger.warning(
+                "Could not install configured provider module(s): "
+                f"{', '.join(still_missing)}. Instances using them will not load."
+            )
+            console.print(
+                f"[yellow]Could not install: {', '.join(still_missing)}. "
+                "Instances using them will not load.[/yellow]"
+            )
+
+        # Ask whether the module is importable -- do not trust the repair's
+        # self-report. install_known_providers() appends a module to `installed`
+        # on subprocess rc == 0 alone, without ever importing it, so an install
+        # that exits 0 but yields an unusable module (broken dependency, entry
+        # point naming a module absent from the built package, stranded
+        # .dist-info) is still reported as installed. Same principle as
+        # is_provider_module_installed()'s docstring: a registered entry point
+        # is NOT sufficient evidence that a provider is usable. Membership in
+        # `installed` is weaker still. It is also not a superset -- a provider
+        # installed locally for development (`uv pip install -e ...`, no
+        # `source:` in settings) is never iterated by install_known_providers()
+        # and so never appears there, despite working fine.
+        if _is_provider_module_installed(current_provider.module_id):
+            # Active provider is usable - session can start.
             logger.debug("check_first_run: auto-install succeeded, no init needed")
             console.print()
             return False
         else:
-            # Auto-fix failed - fall back to provider add prompt
+            # Auto-fix failed for the ACTIVE provider - fall back to add prompt.
             logger.warning(
                 "Failed to auto-install providers after detecting missing modules. "
                 "Will prompt user to add a provider."
             )
             return True
 
-    # Provider configured and module installed - no init needed
+    # Provider configured and all configured modules installed - no init needed
     logger.debug(
         f"check_first_run: provider {current_provider.module_id} configured and installed, "
         "no init needed"
+    )
+    return False
+
+
+def _bounded_confirm(
+    console_arg: Console,
+    prompt: str,
+    default: bool = True,
+    max_attempts: int = 3,
+) -> bool:
+    """Attempt-bounded replacement for ``rich.prompt.Confirm.ask()``.
+
+    GAP-020: ``Confirm.ask()`` re-prompts on invalid (non-y/n) input with
+    **no bound** -- forever, if the user never types a recognized response.
+    Reproduced live: two non-y/n inputs in a row just re-prompt a third
+    time, with nothing indicating there's any limit at all. That's a real
+    gap at a first-run gate a brand-new user hits before anything else
+    works: anyone who doesn't type exactly "y" or "n" (a stray keypress, a
+    pasted line, an automation sending the wrong thing) is stuck with no
+    signal that it will ever end.
+
+    EOF and Ctrl-C were investigated too and are deliberately left alone:
+    Click's own ``BaseCommand.main()`` already catches ``(EOFError,
+    KeyboardInterrupt)`` globally and converts them to a clean "Aborted!"
+    exit (verified from Click's source and confirmed live on native
+    Windows for both Ctrl-C and Ctrl-Z -- Windows' real console EOF key;
+    Ctrl-D, POSIX's EOF key, has no special meaning to the Windows console
+    subsystem at all and is simply inert there, not a bug). Catching EOF
+    here too would just relitigate something Click already gets right, and
+    would silently change "the user asked to stop" into "skip setup and
+    keep going" -- exactly the kind of quiet fallback the far more
+    predictable existing "Aborted!" exit avoids.
+
+    This bounds only the retry count, falling through to the same "setup
+    skipped" messaging an explicit "n" answer already produces once
+    ``max_attempts`` is exhausted, so a run that can't get a valid answer
+    still terminates the prompt loudly and predictably instead of hanging.
+    """
+    prompt_obj = Confirm(prompt, console=console_arg)
+    for _ in range(max_attempts):
+        value = prompt_obj.get_input(
+            console_arg, prompt_obj.make_prompt(default), False
+        )
+        if value == "":
+            return default
+        try:
+            return prompt_obj.process_response(value)
+        except InvalidResponse as error:
+            prompt_obj.on_validate_error(value, error)
+
+    console_arg.print(
+        f"[yellow]No valid y/n response after {max_attempts} attempts. "
+        "Skipping setup.[/yellow]"
     )
     return False
 
@@ -173,7 +296,7 @@ def prompt_first_run_init(console_arg: Console) -> bool:
     )
     console_arg.print()
 
-    if Confirm.ask("Run setup now?", default=True):
+    if _bounded_confirm(console_arg, "Run setup now?", default=True):
         from .provider import provider_manage_loop
 
         settings = _get_settings()
@@ -201,6 +324,10 @@ def auto_init_from_env(console_arg: Console | None = None) -> bool:
     Returns True if a provider was configured, False otherwise.
     This is best-effort — failures are logged but never raised.
     """
+    # Declared before the try block so the except handlers can always read it,
+    # including when the failure happens before the install step runs.
+    install_failures: list[tuple[str, str]] = []
+
     try:
         logger.info(
             "Non-interactive environment detected, "
@@ -209,8 +336,21 @@ def auto_init_from_env(console_arg: Console | None = None) -> bool:
 
         config = create_config_manager()
 
-        # Install providers quietly
-        install_known_providers(config_manager=config, console=None, verbose=False)
+        # Install providers quietly.
+        #
+        # Capture why any install failed. This runs with verbose=False and
+        # console=None, so nothing is printed and the reason would otherwise
+        # only reach the log -- yet an install failure here is the most likely
+        # cause of the "module is not installed" condition detected on the very
+        # next line. Holding onto the reason lets that report name the actual
+        # cause instead of just the symptom.
+        install_failures: list[tuple[str, str]] = []
+        install_known_providers(
+            config_manager=config,
+            console=None,
+            verbose=False,
+            failures_out=install_failures,
+        )
 
         # Detect provider from environment
         module_id = detect_provider_from_env()
@@ -252,6 +392,39 @@ def auto_init_from_env(console_arg: Console | None = None) -> bool:
                 f"[green]\u2713 Auto-configured {display_name} from environment[/green]"
             )
         return True
+
+    except CredentialedProviderModuleMissingError as e:
+        # GAP-003: environment credentials were found for a real provider,
+        # but its module isn't usable. This must be loud and specific --
+        # NOT collapsed into the generic warning below, and NOT allowed to
+        # silently fall through to Ollama (detect_provider_from_env() never
+        # returns "provider-ollama" once this exception is raised, so there
+        # is nothing to silently configure here; we just report and stop).
+        # If the install attempt for this exact provider failed earlier in
+        # this same call, that failure IS the explanation. Report it next to
+        # the symptom rather than making the user re-run and go log-diving to
+        # discover it -- the message otherwise says "not installed" while the
+        # process that just tried to install it knew precisely why it didn't.
+        message = str(e)
+        install_reason = next(
+            (
+                reason
+                for module_id, reason in install_failures
+                if module_id == e.provider_id
+            ),
+            None,
+        )
+        if install_reason:
+            message = (
+                f"{message}\n"
+                f"  The install attempt for {e.provider_id} failed with: "
+                f"{install_reason}"
+            )
+
+        logger.error(f"Auto-init: {message}")
+        if console_arg:
+            console_arg.print(f"[bold red]\u2717 {escape_markup(message)}[/bold red]")
+        return False
 
     except Exception as e:
         logger.warning(f"Auto-init failed: {e}")

@@ -15,6 +15,9 @@ import subprocess
 import urllib.error
 import urllib.request
 from datetime import datetime
+
+from amplifier_foundation.paths.resolution import get_amplifier_home
+from ..utils.atomic_write import atomic_write_json
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -93,7 +96,7 @@ class GitSource:
         self.ref = ref
         self.subdirectory = subdirectory
         # Use consolidated cache path
-        self.cache_dir = Path.home() / ".amplifier" / "cache"
+        self.cache_dir = get_amplifier_home() / "cache"
         self._cached_commit_sha: str | None = None
 
     def _get_effective_url(self) -> str:
@@ -294,8 +297,9 @@ class GitSource:
             "is_mutable": self._is_mutable_ref(),
         }
 
-        metadata_file = cache_path / ".amplifier_cache_metadata.json"
-        metadata_file.write_text(json.dumps(metadata, indent=2))
+        # Atomic: update checks in other processes read this while it is
+        # being rewritten.
+        atomic_write_json(cache_path / ".amplifier_cache_metadata.json", metadata)
 
     def _get_remote_sha_sync(self) -> str | None:
         """Get SHA from GitHub API synchronously."""

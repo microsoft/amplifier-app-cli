@@ -668,17 +668,38 @@ class TestRoutingManageCreateOption:
 
 
 def _seed_provider(settings: AppSettings, providers: list[dict]) -> None:
-    """Seed provider entries with explicit list for fine-grained control."""
+    """Seed provider entries with explicit list for fine-grained control.
+
+    Bypasses the plaintext-secret normalization that ``_write_scope`` now
+    performs on every provider write (see
+    docs/designs/provider-instance-credentials.md addendum) by making the
+    provider module unresolvable for the duration of the seed write --
+    these tests seed literal config values purely for test setup and are
+    not exercising secret-normalization behavior (that has its own
+    dedicated coverage in test_provider_instance_credentials.py).
+    """
     scope_settings = settings._read_scope("global")
     scope_settings["config"] = {"providers": providers}
-    settings._write_scope("global", scope_settings)
+    with patch(
+        "amplifier_app_cli.provider_config_utils.get_provider_info",
+        return_value=None,
+    ):
+        settings._write_scope("global", scope_settings)
 
 
 class TestGetProviderNames:
-    """Tests for _get_provider_names() deduplication."""
+    """Tests for _get_provider_names() disambiguation.
 
-    def test_get_provider_names_deduplicates_same_module(self, tmp_path):
-        """Two providers sharing a module but with different ids yield one type name."""
+    BUG 4 regression coverage: two instances of the same module used to
+    silently collapse to one ambiguous type-name selector (e.g.
+    "chat-completions"), which the routing matrix resolver's
+    find_provider_by_type() cannot use to address a specific instance when
+    both are mounted under distinct ids (e.g. "qwen-3.6", "ornith").
+    """
+
+    def test_get_provider_names_disambiguates_multi_instance_by_id(self, tmp_path):
+        """Two providers sharing a module WITH different ids yield each
+        instance's id, not one collapsed/ambiguous type name."""
         from amplifier_app_cli.commands.routing import _get_provider_names
 
         settings = _make_settings(tmp_path)
@@ -692,7 +713,47 @@ class TestGetProviderNames:
 
         names = _get_provider_names(settings)
 
-        assert names == ["openai"], f"Expected ['openai'], got {names}"
+        assert names == ["openai-1", "openai-2"], (
+            f"Expected distinct instance ids, got {names}. Returning the bare "
+            "type name for both would make them indistinguishable to the "
+            "routing matrix resolver."
+        )
+
+    def test_get_provider_names_single_instance_uses_type_name(self, tmp_path):
+        """A single instance of a module (with or without an id) still uses
+        the short type name -- the common case, unaffected by the fix."""
+        from amplifier_app_cli.commands.routing import _get_provider_names
+
+        settings = _make_settings(tmp_path)
+        _seed_provider(
+            settings,
+            [{"module": "provider-anthropic", "id": "my-anthropic"}],
+        )
+
+        names = _get_provider_names(settings)
+
+        assert names == ["anthropic"], f"Expected ['anthropic'], got {names}"
+
+    def test_get_provider_names_multi_instance_without_ids_falls_back_to_type(
+        self, tmp_path
+    ):
+        """Multiple instances of the same module with NO id set at all can't
+        be disambiguated any further than before -- falls back to the (still
+        ambiguous) type name rather than raising."""
+        from amplifier_app_cli.commands.routing import _get_provider_names
+
+        settings = _make_settings(tmp_path)
+        _seed_provider(
+            settings,
+            [
+                {"module": "provider-openai"},
+                {"module": "provider-openai"},
+            ],
+        )
+
+        names = _get_provider_names(settings)
+
+        assert names == ["openai"]
 
     def test_get_provider_names_returns_all_unique_types(self, tmp_path):
         """Three providers with distinct modules all appear in the result."""
@@ -1136,6 +1197,106 @@ class TestRoutingCreateModelCache:
         )
         assert len(result["anthropic"]) == 1, (
             f"Expected 1 model, got {len(result['anthropic'])}"
+        )
+
+
+class TestModelDiscoveryResolvesInstanceId:
+    """Tests that model-discovery call sites resolve instance ids to module ids.
+
+    _get_provider_names() returns an instance id (e.g. "ornith") instead of a
+    module type name when multiple instances of the same module are
+    configured. get_provider_models() -> load_provider_class() needs the real
+    module id (e.g. "provider-chat-completions"), not the instance id, or
+    class resolution silently fails and no models are returned ("could not
+    fetch models" in the wizard). _build_model_cache() and
+    _list_models_for_provider() must resolve via _resolve_provider_module()
+    before calling get_provider_models(), exactly like the already-working
+    call site in _edit_role().
+    """
+
+    def _seed_multi_instance(self, settings):
+        _seed_provider(
+            settings,
+            [
+                {
+                    "module": "provider-chat-completions",
+                    "id": "qwen-3.6",
+                    "config": {"base_url": "http://box:8080/v1"},
+                },
+                {
+                    "module": "provider-chat-completions",
+                    "id": "ornith",
+                    "config": {"base_url": "http://r11:8081/v1"},
+                },
+            ],
+        )
+
+    def test_build_model_cache_resolves_instance_ids_for_both_providers(self, tmp_path):
+        """_build_model_cache must fetch models for BOTH instance ids of a
+        multi-instance module -- not silently return [] for either."""
+        from unittest.mock import MagicMock
+
+        from amplifier_app_cli.commands.routing import _build_model_cache
+
+        settings = _make_settings(tmp_path)
+        self._seed_multi_instance(settings)
+
+        mock_model = MagicMock()
+        mock_model.id = "some-model"
+        mock_model.name = "some-model"
+
+        calls: list[str] = []
+
+        def fake_get_provider_models(provider_name, collected_config=None):
+            calls.append(provider_name)
+            return [mock_model]
+
+        with patch(
+            "amplifier_app_cli.commands.routing.get_provider_models",
+            side_effect=fake_get_provider_models,
+        ):
+            result = _build_model_cache(["qwen-3.6", "ornith"], settings)
+
+        # get_provider_models must be called with the resolved module id
+        # (provider-chat-completions), never the raw instance id.
+        assert calls == ["provider-chat-completions", "provider-chat-completions"], (
+            f"Expected get_provider_models called with resolved module id "
+            f"for both instances, got: {calls}"
+        )
+
+        # Cache must still be keyed by the ORIGINAL instance id so downstream
+        # lookups by display name (e.g. model_cache.get(provider)) work.
+        assert result.get("qwen-3.6") == [mock_model], (
+            f"Expected models cached under instance id 'qwen-3.6', got: {result}"
+        )
+        assert result.get("ornith") == [mock_model], (
+            f"Expected models cached under instance id 'ornith', got: {result}"
+        )
+
+    def test_list_models_for_provider_resolves_instance_id(self, tmp_path):
+        """_list_models_for_provider must resolve an instance id to its
+        module id before calling get_provider_models()."""
+        from amplifier_app_cli.commands.routing import _list_models_for_provider
+
+        settings = _make_settings(tmp_path)
+        self._seed_multi_instance(settings)
+
+        captured: dict[str, str] = {}
+
+        def fake_get_provider_models(provider_name, collected_config=None, *, require_catalog=False):
+            assert require_catalog is True
+            captured["provider_name"] = provider_name
+            return []
+
+        with patch(
+            "amplifier_app_cli.provider_loader.get_provider_models",
+            side_effect=fake_get_provider_models,
+        ):
+            _list_models_for_provider("ornith", settings=settings)
+
+        assert captured.get("provider_name") == "provider-chat-completions", (
+            f"Expected get_provider_models called with resolved module id "
+            f"'provider-chat-completions', got: {captured.get('provider_name')}"
         )
 
 
@@ -1804,6 +1965,53 @@ class TestEditRole:
             f"Hidden field should not appear in config, got: {result['config']}"
         )
 
+    def test_edit_role_shows_model_dependent_field_for_selected_astra_model(
+        self, tmp_path
+    ):
+        """A routing candidate keeps its model outside config, but predicates
+        must still evaluate against that just-selected model."""
+        from amplifier_app_cli.commands.routing import _edit_role
+
+        settings = _make_settings(tmp_path)
+        _seed_provider(
+            settings,
+            [{"module": "provider-openai", "config": {"default_model": "gpt-5.6-sol"}}],
+        )
+        long_context_field = {
+            "id": "enable_long_context",
+            "display_name": "Enable long context",
+            "field_type": "boolean",
+            "show_when": {
+                "default_model": r"matches:^(?:gpt-5\.6(?:-.*)?|gpt-6-astra)$"
+            },
+        }
+
+        con, _ = _make_test_console()
+        with (
+            patch("amplifier_app_cli.commands.routing.console", con),
+            patch("amplifier_app_cli.commands.routing.Prompt") as mock_prompt,
+            patch("amplifier_app_cli.commands.routing.Confirm") as mock_confirm,
+            patch(
+                "amplifier_app_cli.provider_config_utils._prompt_model_selection",
+                return_value="gpt-6-astra",
+            ),
+            patch(
+                "amplifier_app_cli.commands.routing._get_routing_config_fields",
+                return_value=[long_context_field],
+            ),
+        ):
+            mock_prompt.ask.return_value = "1"
+            mock_confirm.ask.return_value = True
+            result = _edit_role(
+                role_name="general",
+                role_desc="General purpose",
+                provider_names=["openai"],
+                settings=settings,
+            )
+
+        assert result is not None
+        assert result["config"]["enable_long_context"] == "true"
+
 
 # ============================================================
 # Fix 5: _get_provider_config() helper
@@ -1845,6 +2053,155 @@ class TestGetProviderConfig:
         config = _get_provider_config("nonexistent", settings)
 
         assert config is None, f"Expected None for unknown provider, got: {config}"
+
+    def test_get_provider_config_finds_provider_by_instance_id(self, tmp_path):
+        """BUG 4 regression: when _get_provider_names() returns an instance id
+        (e.g. "ornith") for one of several multi-instance providers,
+        _get_provider_config() must be able to look up that exact instance's
+        config by id -- not just by type/module name."""
+        from amplifier_app_cli.commands.routing import _get_provider_config
+
+        settings = _make_settings(tmp_path)
+        _seed_provider(
+            settings,
+            [
+                {
+                    "module": "provider-chat-completions",
+                    "id": "qwen-3.6",
+                    "config": {"base_url": "http://r11:8080/v1"},
+                },
+                {
+                    "module": "provider-chat-completions",
+                    "id": "ornith",
+                    "config": {"base_url": "http://r11:8081/v1"},
+                },
+            ],
+        )
+
+        config = _get_provider_config("ornith", settings)
+
+        assert config is not None
+        assert config.get("base_url") == "http://r11:8081/v1", (
+            f"Expected ornith's own config (not qwen-3.6's), got: {config}"
+        )
+
+    def test_selects_highest_priority_instance_when_type_is_ambiguous(self, tmp_path):
+        """BUG 2 regression: two instances of the same module, each with its
+        OWN distinct id (so ``get_provider_overrides()`` keeps them as two
+        separate entries -- id-less duplicates of the same module collapse
+        into one entry at the settings merge layer, which is a different,
+        already-handled case; see
+        test_get_provider_names_multi_instance_without_ids_falls_back_to_type).
+
+        When ``_get_provider_config()`` is called with the bare TYPE name
+        (e.g. ``"openai"``, as opposed to either instance's id), both entries
+        match on ``p_type == provider_name``. It must resolve to the
+        highest-priority (lowest priority number) instance -- not whichever
+        happens to be first in list order.
+
+        Config-spec-based, priority-aware resolution per amplifier-foundation
+        PR #267 / amplifier-bundle-routing-matrix PR #31.
+        """
+        from amplifier_app_cli.commands.routing import _get_provider_config
+
+        settings = _make_settings(tmp_path)
+        _seed_provider(
+            settings,
+            [
+                {
+                    "module": "provider-openai",
+                    "id": "openai-secondary",
+                    "config": {"priority": 2, "default_model": "wrong-instance"},
+                },
+                {
+                    "module": "provider-openai",
+                    "id": "openai-primary",
+                    "config": {"priority": 1, "default_model": "correct-instance"},
+                },
+            ],
+        )
+
+        config = _get_provider_config("openai", settings)
+
+        assert config is not None, "Expected a config dict, got None"
+        assert config.get("default_model") == "correct-instance", (
+            "_get_provider_config() must resolve to the highest-priority "
+            f"(lowest priority number) instance, got: {config}"
+        )
+
+    def test_selects_highest_priority_when_matched_by_module_name(self, tmp_path):
+        """Same priority-ambiguity bug, but matching via the full module name
+        (e.g. 'provider-anthropic') rather than the bare type name."""
+        from amplifier_app_cli.commands.routing import _get_provider_config
+
+        settings = _make_settings(tmp_path)
+        _seed_provider(
+            settings,
+            [
+                {
+                    "module": "provider-anthropic",
+                    "id": "anthropic-secondary",
+                    "config": {"priority": 5, "default_model": "wrong-instance"},
+                },
+                {
+                    "module": "provider-anthropic",
+                    "id": "anthropic-primary",
+                    "config": {"priority": 1, "default_model": "correct-instance"},
+                },
+            ],
+        )
+
+        config = _get_provider_config("provider-anthropic", settings)
+
+        assert config is not None
+        assert config.get("default_model") == "correct-instance", (
+            f"Expected the priority=1 instance's config, got: {config}"
+        )
+
+
+class TestResolveProviderModule:
+    """Tests for _resolve_provider_module() -- BUG 4 fix.
+
+    _get_provider_names() may return an instance id instead of a module type
+    name. Model-listing helpers need the actual module id to load the right
+    provider implementation; this resolves selector -> module id.
+    """
+
+    def test_resolves_instance_id_to_module(self, tmp_path):
+        from amplifier_app_cli.commands.routing import _resolve_provider_module
+
+        settings = _make_settings(tmp_path)
+        _seed_provider(
+            settings,
+            [
+                {"module": "provider-chat-completions", "id": "qwen-3.6"},
+                {"module": "provider-chat-completions", "id": "ornith"},
+            ],
+        )
+
+        assert (
+            _resolve_provider_module("ornith", settings) == "provider-chat-completions"
+        )
+        assert (
+            _resolve_provider_module("qwen-3.6", settings)
+            == "provider-chat-completions"
+        )
+
+    def test_resolves_type_name_to_module(self, tmp_path):
+        from amplifier_app_cli.commands.routing import _resolve_provider_module
+
+        settings = _make_settings(tmp_path)
+        _seed_provider(settings, [{"module": "provider-anthropic"}])
+
+        assert _resolve_provider_module("anthropic", settings) == "provider-anthropic"
+
+    def test_falls_back_to_selector_as_type_when_unmatched(self, tmp_path):
+        """No matching settings entry -- preserves prior naive behavior."""
+        from amplifier_app_cli.commands.routing import _resolve_provider_module
+
+        settings = _make_settings(tmp_path)
+
+        assert _resolve_provider_module("openai", settings) == "provider-openai"
 
 
 # ============================================================
@@ -2422,3 +2779,122 @@ class TestApplyHookOverridesGuard:
         notify_entries = [h for h in result if h.get("module") == "hooks-notify"]
         assert len(notify_entries) == 1
         assert notify_entries[0]["config"]["topic"] == "alerts"
+
+
+# ============================================================
+# Bug fix: instance-id providers not recognized as "configured"
+# ============================================================
+#
+# _get_configured_provider_types() only ever returned bare module type
+# names (e.g. "chat-completions"), never a provider's instance `id:`
+# (e.g. "ornith", "qwen-3.6"). Matrix candidates that legitimately
+# reference a provider by instance id (added for disambiguation when
+# 2+ instances of the same module are configured) were therefore always
+# reported as "not configured" by the compatibility check, role
+# resolver, and detail-view display -- even though the same id resolves
+# correctly at real routing/delegate time via find_provider_by_type().
+
+
+def _seed_multi_instance_providers(settings: AppSettings) -> None:
+    """Seed two instances of the same module, distinguished by id.
+
+    Mirrors the real-world bug report: two provider-chat-completions
+    entries for different backends ("qwen-3.6" and "ornith"), each with
+    a distinct `id:` but the same `module:`.
+    """
+    scope_settings = settings._read_scope("global")
+    scope_settings["config"] = {
+        "providers": [
+            {
+                "id": "qwen-3.6",
+                "module": "provider-chat-completions",
+                "config": {"priority": 1},
+            },
+            {
+                "id": "ornith",
+                "module": "provider-chat-completions",
+                "config": {"priority": 2},
+            },
+        ]
+    }
+    settings._write_scope("global", scope_settings)
+
+
+class TestConfiguredProviderTypesInstanceId:
+    """Bug fix: instance ids must be recognized as 'configured', not just bare module types."""
+
+    def test_includes_bare_module_type_and_both_instance_ids(self, tmp_path):
+        """Today only {'chat-completions'} is returned; must also include instance ids."""
+        from amplifier_app_cli.commands.routing import _get_configured_provider_types
+
+        settings = _make_settings(tmp_path)
+        _seed_multi_instance_providers(settings)
+
+        result = _get_configured_provider_types(settings)
+
+        assert result == {"chat-completions", "qwen-3.6", "ornith"}, (
+            f"Expected bare module type AND both instance ids, got: {result}"
+        )
+
+    def test_check_compatibility_counts_instance_id_candidate_as_covered(
+        self, tmp_path
+    ):
+        """A role whose only candidate names an instance id ('ornith') must count as covered."""
+        from amplifier_app_cli.commands.routing import (
+            _check_compatibility,
+            _get_configured_provider_types,
+        )
+
+        settings = _make_settings(tmp_path)
+        _seed_multi_instance_providers(settings)
+        provider_types = _get_configured_provider_types(settings)
+
+        matrix_data = {
+            "name": "ornith-only",
+            "roles": {
+                "general": {
+                    "candidates": [
+                        {"provider": "ornith", "model": "ornith-1.0-35b"},
+                    ],
+                },
+            },
+        }
+
+        covered, total = _check_compatibility(matrix_data, provider_types)
+
+        assert (covered, total) == (1, 1), (
+            f"Expected role served by instance id 'ornith' to be covered, got {covered}/{total}"
+        )
+
+    def test_show_matrix_details_marks_instance_id_candidate_as_active(self, tmp_path):
+        """The waterfall display must mark an instance-id candidate as configured/active, not 'not configured'."""
+        from amplifier_app_cli.commands.routing import _show_matrix_details
+
+        settings = _make_settings(tmp_path)
+        _seed_multi_instance_providers(settings)
+
+        matrix = {
+            "name": "ornith-detail",
+            "description": "Instance id detail test",
+            "updated": "2026-07-05",
+            "roles": {
+                "general": {
+                    "description": "Versatile catch-all",
+                    "candidates": [
+                        {"provider": "ornith", "model": "ornith-1.0-35b"},
+                    ],
+                }
+            },
+        }
+
+        con, buf = _make_test_console()
+        with patch("amplifier_app_cli.commands.routing.console", con):
+            _show_matrix_details(matrix, settings)
+
+        rendered = buf.getvalue()
+        assert "not configured" not in rendered, (
+            f"Instance-id candidate 'ornith' incorrectly shown as not configured:\n{rendered}"
+        )
+        assert "active" in rendered, (
+            f"Instance-id candidate 'ornith' should be marked active:\n{rendered}"
+        )

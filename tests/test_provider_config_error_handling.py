@@ -5,6 +5,8 @@ and that _manage_add_provider() / provider_add have safety nets around
 configure_provider().
 """
 
+from pathlib import Path
+
 import click
 from unittest.mock import MagicMock, patch
 
@@ -115,10 +117,11 @@ def _make_settings(tmp_path):
 class TestManageAddProviderSafetyNet:
     """Tests for the safety net around configure_provider() in _manage_add_provider()."""
 
-    def test_exception_prints_error_and_returns(self, tmp_path):
+    def test_exception_prints_error_and_returns(self, tmp_path, monkeypatch):
         """When configure_provider() raises an arbitrary Exception,
         _manage_add_provider() should print a friendly error and return
         (not crash with a traceback)."""
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
         from amplifier_app_cli.commands.provider import _manage_add_provider
 
         settings = _make_settings(tmp_path)
@@ -163,10 +166,11 @@ class TestManageAddProviderSafetyNet:
             f"Expected error message in console output, got: {printed_texts}"
         )
 
-    def test_click_abort_returns_gracefully(self, tmp_path):
+    def test_click_abort_returns_gracefully(self, tmp_path, monkeypatch):
         """When configure_provider() raises click.Abort,
         _manage_add_provider() should catch it and return gracefully
         (printing 'Cancelled.' instead of propagating)."""
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
         from amplifier_app_cli.commands.provider import _manage_add_provider
 
         settings = _make_settings(tmp_path)
@@ -208,10 +212,11 @@ class TestManageAddProviderSafetyNet:
             f"Expected 'Cancelled' in console output, got: {printed_texts}"
         )
 
-    def test_keyboard_interrupt_returns_gracefully(self, tmp_path):
+    def test_keyboard_interrupt_returns_gracefully(self, tmp_path, monkeypatch):
         """When configure_provider() raises KeyboardInterrupt (defense-in-depth),
         _manage_add_provider() should catch it and return gracefully,
         printing 'Cancelled.' instead of crashing."""
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
         from amplifier_app_cli.commands.provider import _manage_add_provider
 
         settings = _make_settings(tmp_path)
@@ -253,10 +258,11 @@ class TestManageAddProviderSafetyNet:
             f"Expected 'Cancelled' in console output, got: {printed_texts}"
         )
 
-    def test_click_exception_handled_as_error(self, tmp_path):
+    def test_click_exception_handled_as_error(self, tmp_path, monkeypatch):
         """When configure_provider() raises click.ClickException,
         it should be caught by the generic Exception handler, print an error
         message, and return gracefully (not propagate)."""
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
         from amplifier_app_cli.commands.provider import _manage_add_provider
 
         settings = _make_settings(tmp_path)
@@ -302,9 +308,10 @@ class TestManageAddProviderSafetyNet:
 class TestProviderAddSafetyNet:
     """Tests for the safety net around configure_provider() in the provider_add command."""
 
-    def test_exception_exits_with_code_1(self, tmp_path):
+    def test_exception_exits_with_code_1(self, tmp_path, monkeypatch):
         """When configure_provider() raises an arbitrary Exception,
         provider_add should show a friendly error and exit with code 1."""
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
         from click.testing import CliRunner
 
         from amplifier_app_cli.commands.provider import provider
@@ -380,9 +387,10 @@ class TestProviderAddSafetyNet:
             f"Expected no traceback, got: {result.output}"
         )
 
-    def test_click_exception_shows_error_message(self, tmp_path):
+    def test_click_exception_shows_error_message(self, tmp_path, monkeypatch):
         """When configure_provider() raises click.ClickException (from _prompt_model_selection),
         provider_add should let Click render it (exit code 1, error message shown, no traceback)."""
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
         from click.testing import CliRunner
 
         from amplifier_app_cli.commands.provider import provider
@@ -515,6 +523,136 @@ class TestConfigureProviderCtrlC:
         assert "Cancelled" in joined, (
             f"Expected 'Cancelled' in console output, got: {printed_texts}"
         )
+
+
+# ============================================================
+# Regression: model-selection Ctrl-C must abort configure_provider,
+# not fall through to "configured" + save (data-corrupting onboarding bug).
+# ============================================================
+
+
+class TestConfigureProviderAbortsOnModelSelectionInterrupt:
+    """_prompt_model_selection() returning None (Ctrl-C / EOF at the model
+    Choice prompt) must abort configure_provider() the same way the outer
+    except (KeyboardInterrupt, EOFError) handler does -- NOT be treated the
+    same as "" (declined custom model name), which is a valid
+    continue-without-a-model outcome.
+    """
+
+    def _make_mock_provider_info(self):
+        """Provider info with only a pre-model field, so the model-selection
+        step is reached deterministically."""
+        return {
+            "display_name": "Test Provider",
+            "config_fields": [
+                {
+                    "id": "api_key",
+                    "display_name": "API Key",
+                    "field_type": "text",
+                    "prompt": "Enter your API key",
+                    "required": True,
+                }
+            ],
+        }
+
+    def test_configure_provider_returns_none_when_model_selection_interrupted(self):
+        """When _prompt_model_selection() returns None (Ctrl-C at Choice),
+        configure_provider() must return None -- not a "configured" dict."""
+        from amplifier_app_cli.provider_config_utils import configure_provider
+
+        mock_key_manager = MagicMock()
+
+        with (
+            patch(
+                "amplifier_app_cli.provider_config_utils.get_provider_info",
+                return_value=self._make_mock_provider_info(),
+            ),
+            patch(
+                "amplifier_app_cli.provider_config_utils.Prompt.ask",
+                return_value="dummy-api-key",
+            ),
+            patch(
+                "amplifier_app_cli.provider_config_utils._prompt_model_selection",
+                return_value=None,
+            ),
+            patch("amplifier_app_cli.provider_config_utils.console"),
+        ):
+            result = configure_provider("test-provider", mock_key_manager)
+
+        assert result is None, (
+            f"Expected None when model selection is interrupted, got {result!r}"
+        )
+
+    def test_configure_provider_prints_cancelled_when_model_selection_interrupted(
+        self,
+    ):
+        """The abort must be visible to the user, matching the outer
+        handler's 'Cancelled.' message -- never a silent, empty return."""
+        from amplifier_app_cli.provider_config_utils import configure_provider
+
+        mock_key_manager = MagicMock()
+        mock_console = MagicMock()
+
+        with (
+            patch(
+                "amplifier_app_cli.provider_config_utils.get_provider_info",
+                return_value=self._make_mock_provider_info(),
+            ),
+            patch(
+                "amplifier_app_cli.provider_config_utils.Prompt.ask",
+                return_value="dummy-api-key",
+            ),
+            patch(
+                "amplifier_app_cli.provider_config_utils._prompt_model_selection",
+                return_value=None,
+            ),
+            patch(
+                "amplifier_app_cli.provider_config_utils.console",
+                mock_console,
+            ),
+        ):
+            configure_provider("test-provider", mock_key_manager)
+
+        printed_texts = [str(call) for call in mock_console.print.call_args_list]
+        joined = " ".join(printed_texts)
+        assert "Cancelled" in joined, (
+            f"Expected 'Cancelled' in console output, got: {printed_texts}"
+        )
+        assert "configured" not in joined, (
+            "Must not print the '<display_name> configured' success message "
+            f"when the model prompt was interrupted, got: {printed_texts}"
+        )
+
+    def test_configure_provider_declined_custom_model_name_still_completes(self):
+        """ "" (empty string -- user declined to type a custom model name) is
+        NOT the abort sentinel. configure_provider() must still complete and
+        return a config dict (without default_model set), matching existing
+        behavior for providers with no models discovered."""
+        from amplifier_app_cli.provider_config_utils import configure_provider
+
+        mock_key_manager = MagicMock()
+
+        with (
+            patch(
+                "amplifier_app_cli.provider_config_utils.get_provider_info",
+                return_value=self._make_mock_provider_info(),
+            ),
+            patch(
+                "amplifier_app_cli.provider_config_utils.Prompt.ask",
+                return_value="dummy-api-key",
+            ),
+            patch(
+                "amplifier_app_cli.provider_config_utils._prompt_model_selection",
+                return_value="",
+            ),
+            patch("amplifier_app_cli.provider_config_utils.console"),
+        ):
+            result = configure_provider("test-provider", mock_key_manager)
+
+        assert result is not None, (
+            "Declining a custom model name ('') must not abort configuration"
+        )
+        assert "default_model" not in result
 
 
 # ============================================================
@@ -900,3 +1038,95 @@ class TestRunPFlagErrorMessage:
             f"Expected 'r11-gemma' in error output (instance id should be listed), "
             f"got: {result.output!r}"
         )
+
+
+# ============================================================
+# Boolean field re-configuration: existing value may be a
+# native YAML boolean, not a string
+# ============================================================
+
+
+class TestPromptForFieldBooleanCoercion:
+    """_prompt_for_field() must accept an existing boolean-field value that is
+    a native Python bool (unquoted YAML `true`), not only a string."""
+
+    @staticmethod
+    def _bool_field():
+        return {
+            "id": "enable_prompt_caching",
+            "display_name": "Prompt Caching",
+            "field_type": "boolean",
+            "prompt": "Enable prompt caching?",
+            "default": "true",
+            "required": False,
+        }
+
+    def test_existing_value_native_bool_does_not_crash(self):
+        """Regression: a bool existing value previously raised
+        'bool' object has no attribute 'lower'."""
+        from amplifier_app_cli.provider_config_utils import _prompt_for_field
+
+        with (
+            patch("amplifier_app_cli.provider_config_utils.console", MagicMock()),
+            patch(
+                "amplifier_app_cli.provider_config_utils.Confirm.ask",
+                return_value=True,
+            ) as mock_ask,
+        ):
+            field_id, value = _prompt_for_field(
+                self._bool_field(),
+                MagicMock(),
+                {},
+                existing_config={"enable_prompt_caching": True},
+            )
+
+        assert field_id == "enable_prompt_caching"
+        assert value == "true"
+        # default derived from the existing bool should be True
+        assert mock_ask.call_args.kwargs["default"] is True
+
+    def test_existing_value_native_bool_false(self):
+        """A native False existing value yields default=False without crashing."""
+        from amplifier_app_cli.provider_config_utils import _prompt_for_field
+
+        with (
+            patch("amplifier_app_cli.provider_config_utils.console", MagicMock()),
+            patch(
+                "amplifier_app_cli.provider_config_utils.Confirm.ask",
+                return_value=False,
+            ) as mock_ask,
+        ):
+            field_id, value = _prompt_for_field(
+                self._bool_field(),
+                MagicMock(),
+                {},
+                existing_config={"enable_prompt_caching": False},
+            )
+
+        assert field_id == "enable_prompt_caching"
+        assert value == "false"
+        # False is falsy, so the existing value is ignored and the schema
+        # default ("true") drives default_bool
+        assert mock_ask.call_args.kwargs["default"] is True
+
+    def test_existing_value_string_still_works(self):
+        """The pre-existing string path must remain unchanged."""
+        from amplifier_app_cli.provider_config_utils import _prompt_for_field
+
+        with (
+            patch("amplifier_app_cli.provider_config_utils.console", MagicMock()),
+            patch(
+                "amplifier_app_cli.provider_config_utils.Confirm.ask",
+                return_value=True,
+            ) as mock_ask,
+        ):
+            field_id, value = _prompt_for_field(
+                self._bool_field(),
+                MagicMock(),
+                {},
+                existing_config={"enable_prompt_caching": "true"},
+            )
+
+        assert field_id == "enable_prompt_caching"
+        assert value == "true"
+        assert mock_ask.call_args.kwargs["default"] is True

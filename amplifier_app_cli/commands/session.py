@@ -6,24 +6,45 @@ import asyncio
 import json
 import sys
 from collections.abc import Callable
+from contextlib import contextmanager
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import click
 from rich.panel import Panel
 from rich.prompt import Prompt
 from rich.table import Table
 
+if TYPE_CHECKING:
+    from amplifier_foundation.bundle import PreparedBundle
+    from rich.console import Console
+
+from amplifier_foundation.paths.resolution import get_amplifier_home
 from ..console import console
+from ..session_handoff import takeover_options
 from ..ui.item_renderer import ItemRenderer
 from ..ui.view_policy import resolve_view, view_flags
 from ..utils.error_format import escape_markup
+from ..utils.shell_completion import (
+    complete_bundle_names,
+    complete_current_project_session_ids,
+)
 from ..lib.settings import AppSettings
 from ..project_utils import get_project_slug
 from ..runtime.config import resolve_config
 from ..session_store import SessionStore, extract_session_mode
+from ..shared_root_state import (
+    SharedRootSession,
+    SharedRootSessionBusyError,
+    _shared_root_platform_supported,
+    list_shared_root_ids,
+    load_root_resume,
+    resolve_root_session_id,
+    shared_root_id_supported,
+)
 from ..types import (
     ExecuteSingleProtocol,
     InteractiveChatProtocol,
@@ -33,17 +54,33 @@ from ..types import (
 # Import session fork utilities from foundation
 try:
     from amplifier_foundation.session import (
-        fork_session,
-        get_fork_preview,
+        fork_session_in_memory,
+        find_orphaned_tool_calls,
+        get_turn_boundaries,
         get_session_lineage,
         get_turn_summary,
         count_turns,
-        ForkResult,
     )
 
     HAS_SESSION_FORK = True
 except ImportError:
     HAS_SESSION_FORK = False
+
+
+@contextmanager
+def _fork_source(store: SessionStore, session_id: str):
+    """Read recovered native history while retaining supported writer ownership."""
+    if _shared_root_platform_supported() and shared_root_id_supported(session_id):
+        root = SharedRootSession.acquire(session_id)
+        try:
+            history = root.read(store)
+            if history is None:
+                raise FileNotFoundError("Saved history disappeared before it could be forked.")
+            yield history
+        finally:
+            root.release()
+    else:
+        yield load_root_resume(store, session_id)
 
 
 def _record_bundle_override(
@@ -106,7 +143,7 @@ def _prepare_resume_context(
             - active_bundle: str (display name like "bundle:foundation")
     """
     store = SessionStore()
-    transcript, metadata = store.load(session_id)
+    transcript, metadata = load_root_resume(store, session_id)
 
     # Extract bundle from saved session metadata
     saved_bundle, _ = extract_session_mode(metadata)
@@ -137,6 +174,7 @@ def _prepare_resume_context(
 
     # Get project slug for session-scoped settings
     project_slug = get_project_slug()
+    app_settings = app_settings.with_session(session_id, project_slug)
 
     # Resolve configuration using unified function (single source of truth)
     config_data, prepared_bundle = resolve_config(
@@ -181,7 +219,7 @@ def _display_session_history(
         show_thinking: Whether to show thinking blocks
         max_messages: Max messages to show (0 = all, default 10)
     """
-    from ..ui import render_message
+    from ..ui import is_displayable_session_message, render_message
 
     # Build banner with session info
     session_id = metadata.get("session_id", "unknown")
@@ -213,8 +251,8 @@ def _display_session_history(
     console.print(Panel.fit(banner_text, border_style="cyan"))
     console.print()
 
-    # Filter to user/assistant messages only
-    display_messages = [m for m in transcript if m.get("role") in ("user", "assistant")]
+    # Filter display-only persisted reminders before applying the history limit.
+    display_messages = [m for m in transcript if is_displayable_session_message(m)]
 
     # Handle message limiting
     skipped_count = 0
@@ -250,7 +288,7 @@ async def _replay_session_history(
         speed: Speed multiplier (2.0 = twice as fast)
         show_thinking: Whether to show thinking blocks
     """
-    from ..ui import render_message
+    from ..ui import is_displayable_session_message, render_message
 
     # Build banner with session info and replay status
     session_id = metadata.get("session_id", "unknown")
@@ -288,10 +326,7 @@ async def _replay_session_history(
 
     for idx, message in enumerate(transcript):
         try:
-            role = message.get("role")
-
-            # Skip system/developer messages
-            if role not in ("user", "assistant"):
+            if not is_displayable_session_message(message):
                 continue
 
             # Calculate delay (uses timestamps if available, else content-based)
@@ -324,7 +359,7 @@ async def _replay_session_history(
     # Show remaining messages if interrupted
     if interrupted:
         for remaining_message in transcript[interrupt_index + 1 :]:
-            if remaining_message.get("role") in ("user", "assistant"):
+            if is_displayable_session_message(remaining_message):
                 render_message(remaining_message, console, show_thinking=show_thinking)
 
 
@@ -389,6 +424,7 @@ def register_session_commands(
         "-B",
         help="[Experimental] Force a different bundle for this session. "
         "May cause instability if the bundle differs significantly from the original.",
+        shell_complete=complete_bundle_names,
     )
     @click.option(
         "--no-history", is_flag=True, help="Skip displaying conversation history"
@@ -409,6 +445,7 @@ def register_session_commands(
     @click.option(
         "--show-thinking", is_flag=True, help="Show thinking blocks in history"
     )
+    @takeover_options
     def continue_session(
         prompt: str | None,
         force_bundle: str | None,
@@ -426,7 +463,11 @@ def register_session_commands(
         store = SessionStore()
 
         # Get most recent session
-        session_ids = store.list_sessions()
+        try:
+            shared_ids = list_shared_root_ids()
+        except Exception:
+            shared_ids = []
+        session_ids = list(dict.fromkeys([*store.list_sessions(), *shared_ids]))
         if not session_ids:
             console.print("[yellow]No sessions found to resume.[/yellow]")
             console.print("\nStart a new session with: [cyan]amplifier[/cyan]")
@@ -539,7 +580,11 @@ def register_session_commands(
         "--project", type=click.Path(), help="Show sessions for specific project path"
     )
     @click.option(
-        "--tree", "-t", "tree_session", help="Show lineage tree for a session"
+        "--tree",
+        "-t",
+        "tree_session",
+        help="Show lineage tree for a session",
+        shell_complete=complete_current_project_session_ids,
     )
     @view_flags
     def sessions_list(
@@ -590,7 +635,6 @@ def register_session_commands(
 
             # Show current session
             current_indent = "  " * len(ancestors)
-            session_info = _get_session_display_info(store, session_id)
             forked_info = ""
             if lineage.get("forked_from_turn"):
                 forked_info = (
@@ -622,7 +666,7 @@ def register_session_commands(
             )
             return
         if all_projects:
-            projects_dir = Path.home() / ".amplifier" / "projects"
+            projects_dir = get_amplifier_home() / "projects"
             if not projects_dir.exists():
                 console.print("[yellow]No sessions found.[/yellow]")
                 return
@@ -716,9 +760,7 @@ def register_session_commands(
             if not project_slug.startswith("-"):
                 project_slug = "-" + project_slug
 
-            sessions_dir = (
-                Path.home() / ".amplifier" / "projects" / project_slug / "sessions"
-            )
+            sessions_dir = get_amplifier_home() / "projects" / project_slug / "sessions"
             if not sessions_dir.exists():
                 console.print(
                     f"[yellow]No sessions found for project: {project}[/yellow]"
@@ -748,7 +790,7 @@ def register_session_commands(
         )
 
     @session.command(name="show")
-    @click.argument("session_id")
+    @click.argument("session_id", shell_complete=complete_current_project_session_ids)
     @click.option(
         "--with-transcript",
         "-T",
@@ -763,7 +805,7 @@ def register_session_commands(
         store = SessionStore()
 
         try:
-            session_id = store.find_session(session_id)
+            session_id = resolve_root_session_id(store, session_id)
         except FileNotFoundError:
             console.print(f"[red]Error:[/red] No session found matching '{session_id}'")
             sys.exit(1)
@@ -772,7 +814,7 @@ def register_session_commands(
             sys.exit(1)
 
         try:
-            transcript, metadata = store.load(session_id)
+            transcript, metadata = load_root_resume(store, session_id)
         except Exception as exc:
             console.print(f"[red]Error loading session:[/red] {escape_markup(exc)}")
             sys.exit(1)
@@ -805,7 +847,7 @@ def register_session_commands(
                 console.print(json.dumps(turn, indent=2))
 
     @session.command(name="fork")
-    @click.argument("session_id")
+    @click.argument("session_id", shell_complete=complete_current_project_session_ids)
     @click.option(
         "--at-turn",
         "-t",
@@ -821,7 +863,11 @@ def register_session_commands(
         is_flag=True,
         help="Resume forked session immediately",
     )
-    @click.option("--no-events", is_flag=True, help="Skip copying events.jsonl")
+    @click.option(
+        "--no-events",
+        is_flag=True,
+        help="Compatibility option; forks never copy event logs.",
+    )
     def sessions_fork(
         session_id: str,
         turn: int | None,
@@ -851,7 +897,7 @@ def register_session_commands(
 
         # Find the session
         try:
-            session_id = store.find_session(session_id)
+            session_id = resolve_root_session_id(store, session_id)
         except FileNotFoundError:
             console.print(f"[red]Error:[/red] No session found matching '{session_id}'")
             sys.exit(1)
@@ -859,26 +905,31 @@ def register_session_commands(
             console.print(f"[red]Error:[/red] {escape_markup(e)}")
             sys.exit(1)
 
-        session_dir = store.base_dir / session_id
-
-        # If no turn specified, show interactive selection or use latest
-        if turn is None:
-            # Load transcript to count turns
-            transcript_path = session_dir / "transcript.jsonl"
-            if not transcript_path.exists():
-                console.print(f"[red]Error:[/red] No transcript found for session")
+        if new_name:
+            try:
+                target_ids = {session_id, *list_shared_root_ids()}
+            except Exception as exc:
+                console.print(
+                    f"[red]Cannot safely inspect fork target:[/red] {escape_markup(exc)}"
+                )
+                sys.exit(1)
+            if store.exists(new_name) or new_name in target_ids:
+                console.print(
+                    f"[red]Error:[/red] Fork target '{escape_markup(new_name)}' already exists."
+                )
                 sys.exit(1)
 
-            messages = []
-            with open(transcript_path, "r", encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if line:
-                        try:
-                            messages.append(json.loads(line))
-                        except json.JSONDecodeError:
-                            continue
+        try:
+            with _fork_source(store, session_id) as (messages, _metadata):
+                pass
+        except Exception as exc:
+            console.print(f"[red]Cannot safely fork session:[/red] {escape_markup(exc)}")
+            sys.exit(1)
 
+        session_dir = store.base_dir / session_id
+
+        # Select and preview the exact recovered messages used by resume.
+        if turn is None:
             max_turns = count_turns(messages)
             if max_turns == 0:
                 console.print(
@@ -932,11 +983,25 @@ def register_session_commands(
                 console.print("[yellow]Cancelled[/yellow]")
                 return
 
-        # Show preview before forking
+        # Use Foundation's pure message operations instead of reopening a raw
+        # primary transcript, which may be absent or have a readable backup.
         try:
-            preview = get_fork_preview(session_dir, turn)
+            max_turns = count_turns(messages)
+            if turn < 1 or turn > max_turns:
+                raise ValueError(f"Turn {turn} out of range (1-{max_turns})")
+            boundaries = get_turn_boundaries(messages)
+            end_index = boundaries[turn] if turn < max_turns else len(messages)
+            sliced = messages[:end_index]
+            orphaned = find_orphaned_tool_calls(sliced)
+            preview = {
+                "parent_id": session_id,
+                "max_turns": max_turns,
+                "message_count": len(sliced),
+                "has_orphaned_tools": bool(orphaned),
+                "orphaned_tool_count": len(orphaned),
+            }
             console.print()
-            console.print(f"[bold]Fork Preview:[/bold]")
+            console.print("[bold]Fork Preview:[/bold]")
             console.print(f"  Parent: {preview['parent_id'][:8]}...")
             console.print(f"  Fork at turn: {turn} of {preview['max_turns']}")
             console.print(f"  Messages to copy: {preview['message_count']}")
@@ -949,14 +1014,42 @@ def register_session_commands(
             console.print(f"[red]Error:[/red] {escape_markup(e)}")
             sys.exit(1)
 
-        # Perform the fork
+        # Re-read immediately before mutation under the supported writer lock:
+        # another host may have saved since the display-only preview.
         try:
-            result = fork_session(
-                session_dir,
-                turn=turn,
-                new_session_id=new_name,
-                include_events=not no_events,
-            )
+            with _fork_source(store, session_id) as (action_messages, action_metadata):
+                result = fork_session_in_memory(
+                    action_messages, turn=turn, parent_id=session_id
+                )
+                child_id = new_name or result.session_id
+                child_messages = result.messages or []
+                from ..cost_history import build_fork_cost_boundary
+
+                boundary = build_fork_cost_boundary(
+                    parent_dir=session_dir,
+                    parent_id=session_id,
+                    parent_messages=action_messages,
+                    parent_metadata=action_metadata,
+                    fork_turn=result.forked_from_turn,
+                    child_messages=child_messages,
+                )
+                now = datetime.now(UTC).isoformat()
+                store.save_new(
+                    child_id,
+                    child_messages,
+                    {
+                        "session_id": child_id,
+                        "parent_id": session_id,
+                        "forked_from_turn": result.forked_from_turn,
+                        "fork_cost_boundary": boundary,
+                        "forked_at": now,
+                        "created": now,
+                        "turn_count": count_turns(child_messages),
+                        "bundle": action_metadata.get("bundle"),
+                        "model": action_metadata.get("model"),
+                    },
+                )
+                result.session_id = child_id
 
             console.print(
                 f"[green]✓[/green] Forked session created: {result.session_id}"
@@ -964,8 +1057,9 @@ def register_session_commands(
             console.print(f"  Messages: {result.message_count}")
             console.print(f"  Parent: {result.parent_id[:8]}...")
             console.print(f"  Forked at turn: {result.forked_from_turn}")
-            if result.events_count > 0:
-                console.print(f"  Events copied: {result.events_count}")
+            console.print("  Event history remains with its original owners.")
+            if no_events:
+                console.print("  --no-events accepted for compatibility (no event logs are copied).")
             console.print()
             console.print(
                 f"Resume with: [cyan]amplifier session resume {result.session_id[:8]}[/cyan]"
@@ -993,14 +1087,14 @@ def register_session_commands(
             sys.exit(1)
 
     @session.command(name="delete")
-    @click.argument("session_id")
+    @click.argument("session_id", shell_complete=complete_current_project_session_ids)
     @click.option("--force", "-f", is_flag=True, help="Skip confirmation")
     def sessions_delete(session_id: str, force: bool):
         """Delete a stored session."""
         store = SessionStore()
 
         try:
-            session_id = store.find_session(session_id)
+            session_id = resolve_root_session_id(store, session_id)
         except FileNotFoundError:
             console.print(f"[red]Error:[/red] No session found matching '{session_id}'")
             sys.exit(1)
@@ -1018,19 +1112,37 @@ def register_session_commands(
             import shutil
 
             session_path = store.base_dir / session_id
-            shutil.rmtree(session_path)
+            if _shared_root_platform_supported() and shared_root_id_supported(session_id):
+                # Serialize deletion with Foundation's writer and retain its
+                # stable session.lock directory for other hosts.
+                root = SharedRootSession.acquire(session_id)
+                try:
+                    root.held.check()
+                    from amplifier_foundation.session.metadata import metadata_lock
+                    with metadata_lock(session_path):
+                        if session_path.exists():
+                            shutil.rmtree(session_path)
+                    root.delete_checkpoint()
+                finally:
+                    root.release()
+            else:
+                shutil.rmtree(session_path)
             console.print(f"[green]✓[/green] Deleted session: {session_id}")
+        except SharedRootSessionBusyError as exc:
+            console.print(f"[red]Error:[/red] {escape_markup(exc)}")
+            sys.exit(1)
         except Exception as exc:
             console.print(f"[red]Error deleting session:[/red] {escape_markup(exc)}")
             sys.exit(1)
 
     @session.command(name="resume")
-    @click.argument("session_id")
+    @click.argument("session_id", shell_complete=complete_current_project_session_ids)
     @click.option(
         "--force-bundle",
         "-B",
         help="[Experimental] Force a different bundle for this session. "
         "May cause instability if the bundle differs significantly from the original.",
+        shell_complete=complete_bundle_names,
     )
     @click.option(
         "--no-history", is_flag=True, help="Skip displaying conversation history"
@@ -1051,6 +1163,7 @@ def register_session_commands(
     @click.option(
         "--show-thinking", is_flag=True, help="Show thinking blocks in history"
     )
+    @takeover_options
     def sessions_resume(
         session_id: str,
         force_bundle: str | None,
@@ -1064,7 +1177,7 @@ def register_session_commands(
         store = SessionStore()
 
         try:
-            session_id = store.find_session(session_id)
+            session_id = resolve_root_session_id(store, session_id)
         except FileNotFoundError:
             console.print(f"[red]Error:[/red] No session found matching '{session_id}'")
             sys.exit(1)
@@ -1136,6 +1249,13 @@ def register_session_commands(
     def sessions_cleanup(days: int, force: bool):
         """Delete sessions older than N days."""
         store = SessionStore()
+        try:
+            shared_ids = list_shared_root_ids()
+        except Exception as exc:
+            console.print(
+                f"[red]Cannot safely inspect shared sessions:[/red] {escape_markup(exc)}"
+            )
+            sys.exit(1)
 
         if not force:
             confirm = console.input(f"Delete sessions older than {days} days? [y/N]: ")
@@ -1144,15 +1264,68 @@ def register_session_commands(
                 return
 
         cutoff = datetime.now(UTC) - timedelta(days=days)
-        removed = store.cleanup_old_sessions(days=days)
+        shared_skipped = set(shared_ids)
+        busy_skipped: set[str] = set()
+
+        def remove_safely(session_path: Path) -> bool:
+            """Retain a Foundation lock through native history deletion."""
+
+            if (
+                not _shared_root_platform_supported()
+                or not shared_root_id_supported(session_path.name)
+            ):
+                import shutil
+
+                shutil.rmtree(session_path)
+                return True
+            try:
+                root = SharedRootSession.acquire(session_path.name)
+            except SharedRootSessionBusyError:
+                busy_skipped.add(session_path.name)
+                return False
+            try:
+                if root.held.read() is not None:
+                    shared_skipped.add(session_path.name)
+                    return False
+                import shutil
+
+                shutil.rmtree(session_path)
+                return True
+            finally:
+                root.release()
+
+        try:
+            removed = store.cleanup_old_sessions(
+                days=days,
+                protected_ids=set(shared_ids),
+                remove_session=remove_safely,
+            )
+        except Exception as exc:
+            console.print(f"[red]Error cleaning sessions:[/red] {escape_markup(exc)}")
+            sys.exit(1)
 
         console.print(
             f"[green]✓[/green] Removed {removed} sessions older than {cutoff:%Y-%m-%d}"
         )
+        if shared_skipped:
+            console.print(
+                f"[dim]Skipped {len(shared_skipped)} shared-root session(s): "
+                "cleanup preserves historical checkpoints.[/dim]"
+            )
+        if busy_skipped:
+            console.print(
+                f"[dim]Skipped {len(busy_skipped)} busy session(s): "
+                "finish/exit that owner before cleanup.[/dim]"
+            )
 
     # Register interactive resume on root CLI (not session subgroup)
     @cli.command(name="resume")
-    @click.argument("session_id", required=False, default=None)
+    @click.argument(
+        "session_id",
+        required=False,
+        default=None,
+        shell_complete=complete_current_project_session_ids,
+    )
     @click.option(
         "--limit", "-n", default=10, type=int, help="Number of sessions per page"
     )
@@ -1161,6 +1334,7 @@ def register_session_commands(
         "-B",
         help="[Experimental] Force a different bundle for this session. "
         "May cause instability if the bundle differs significantly from the original.",
+        shell_complete=complete_bundle_names,
     )
     @click.pass_context
     def interactive_resume(
@@ -1177,7 +1351,7 @@ def register_session_commands(
             # Direct resume with partial ID
             store = SessionStore()
             try:
-                full_id = store.find_session(session_id)
+                full_id = resolve_root_session_id(store, session_id)
             except FileNotFoundError:
                 console.print(
                     f"[red]Error:[/red] No session found matching '{session_id}'"
@@ -1242,14 +1416,14 @@ def _get_session_display_info(store: SessionStore, session_id: str) -> dict:
         session_id: Session ID to get info for
 
     Returns:
-        Dict with keys: session_id, name, bundle, turn_count, time_ago, mtime
+        Dict with keys: session_id, name, bundle, message_count, time_ago, mtime
     """
     session_path = store.base_dir / session_id
     info = {
         "session_id": session_id,
         "name": "",
         "bundle": "unknown",
-        "turn_count": "?",
+        "message_count": "?",
         "time_ago": "unknown",
         "mtime": 0,
     }
@@ -1268,7 +1442,7 @@ def _get_session_display_info(store: SessionStore, session_id: str) -> dict:
     if transcript_file.exists():
         try:
             with open(transcript_file, encoding="utf-8") as f:
-                info["turn_count"] = str(sum(1 for _ in f))
+                info["message_count"] = str(sum(1 for line in f if line.strip()))
         except Exception:
             pass
 
@@ -1303,7 +1477,11 @@ def _interactive_resume_impl(
     """
     store = SessionStore()
     # list_sessions() defaults to top_level_only=True, filtering out spawned sub-sessions
-    all_session_ids = store.list_sessions()
+    try:
+        shared_ids = list_shared_root_ids()
+    except Exception:
+        shared_ids = []
+    all_session_ids = list(dict.fromkeys([*store.list_sessions(), *shared_ids]))
 
     if not all_session_ids:
         console.print("[yellow]No sessions found to resume.[/yellow]")
@@ -1312,7 +1490,7 @@ def _interactive_resume_impl(
 
     # If only one session, auto-select it
     if len(all_session_ids) == 1:
-        console.print(f"[dim]Only one session found, resuming...[/dim]")
+        console.print("[dim]Only one session found, resuming...[/dim]")
         ctx.invoke(
             sessions_resume_cmd,
             session_id=all_session_ids[0],
@@ -1364,7 +1542,7 @@ def _interactive_resume_impl(
             console.print(
                 f"  [cyan][{idx}][/cyan] {name_display}{short_id} | "
                 f"[magenta]{bundle}[/magenta] | "
-                f"{info['turn_count']} turns | "
+                f"{info['message_count']} messages | "
                 f"[dim]{info['time_ago']}[/dim]",
                 highlight=False,
             )
@@ -1451,7 +1629,13 @@ def _display_project_sessions(
     view: str = "compact",
     fmt: str = "text",
 ) -> None:
-    session_ids = store.list_sessions()[:limit]
+    try:
+        shared_ids = list_shared_root_ids()
+    except Exception:
+        shared_ids = []
+    session_ids = list(dict.fromkeys([*store.list_sessions(), *shared_ids]))[
+        :limit
+    ]
 
     if not session_ids:
         console.print("[yellow]No sessions found.[/yellow]")
@@ -1467,8 +1651,12 @@ def _display_project_sessions(
             modified = "unknown"
 
         session_name = ""
+        shared_transcript: list[dict] | None = None
         try:
-            metadata = store.get_metadata(session_id)
+            if session_path.exists():
+                metadata = store.get_metadata(session_id)
+            else:
+                shared_transcript, metadata = load_root_resume(store, session_id)
             session_name = metadata.get("name", "")
         except Exception:
             pass
@@ -1481,6 +1669,8 @@ def _display_project_sessions(
                     message_count = str(sum(1 for _ in f))
             except Exception:
                 pass
+        elif shared_transcript is not None:
+            message_count = str(len(shared_transcript))
 
         short_id = session_id[:8] + "..."
         items.append(

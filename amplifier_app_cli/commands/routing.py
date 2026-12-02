@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, cast
 
@@ -13,10 +14,19 @@ from rich.console import Console
 from rich.prompt import Confirm, Prompt
 from rich.table import Table
 
+from amplifier_foundation.paths.resolution import get_amplifier_home
+from amplifier_foundation.model_patterns import (
+    is_glob_pattern as _is_glob,
+    select_model_pattern,
+)
 from ..lib.bundle_loader.discovery import WELL_KNOWN_BUNDLES
-from ..lib.settings import AppSettings, Scope
+from ..lib.routing_provenance import resolve_matrix_origins, resolve_winning_paths
+from ..lib.settings import AppSettings, Scope, get_custom_routing_dir
+from ..provider_config_utils import _should_show_field
 from ..provider_loader import get_provider_info, get_provider_models
+from ..provider_manager import resolve_provider_entry
 from ..ui.item_renderer import ItemRenderer
+from ..utils.atomic_write import atomic_write_yaml
 from ..ui.view_policy import resolve_view, view_flags
 from ..ui.scope import (
     is_scope_change_available,
@@ -106,11 +116,10 @@ def _discover_matrix_files() -> list[Path]:
     routing list` work out of the box instead of silently returning an
     empty list and telling the user to run a different command.
     """
-    home = Path.home()
     files: list[Path] = []
 
     # Bundle cache matrices (lazy-fetch on first use)
-    cache_base = home / ".amplifier" / "cache"
+    cache_base = get_amplifier_home() / "cache"
     bundle_dirs = (
         list(cache_base.glob("amplifier-bundle-routing-matrix-*"))
         if cache_base.exists()
@@ -132,8 +141,8 @@ def _discover_matrix_files() -> list[Path]:
         if routing_dir.is_dir():
             files.extend(routing_dir.glob("*.yaml"))
 
-    # Custom user matrices
-    custom_dir = home / ".amplifier" / "routing"
+    # Custom user matrices (single source of truth: get_custom_routing_dir())
+    custom_dir = get_custom_routing_dir()
     if custom_dir.is_dir():
         files.extend(custom_dir.glob("*.yaml"))
 
@@ -149,20 +158,261 @@ def _load_matrix(path: Path) -> dict[str, Any] | None:
         return None
 
 
-def _load_all_matrices(matrix_files: list[Path]) -> dict[str, dict[str, Any]]:
-    """Load all matrix files into a name -> data dict."""
-    matrices: dict[str, dict[str, Any]] = {}
-    for path in matrix_files:
-        data = _load_matrix(path)
+def _load_all_matrices_with_paths(
+    matrix_files: list[Path],
+    origins: Mapping[str, Any] | None = None,
+) -> dict[str, tuple[dict[str, Any], Path]]:
+    """Load one row per matrix: file stem -> (data, the file that wins).
+
+    Keyed by **file stem**, and the file behind each row is the one
+    ``resolve_matrix_source()`` would load. Both halves of that sentence are
+    the fix; the previous implementation was::
+
+        matrices: dict[str, tuple[dict[str, Any], Path]] = {}
+        for path in matrix_files:
+            data = _load_matrix(path)
+            if data and "name" in data:
+                matrices[data["name"]] = (data, path)
+
+    which keyed on the ``name:`` field *inside* each YAML and let the LAST
+    file in ``sorted(_discover_matrix_files())`` overwrite the entry. Neither
+    half matches the loader:
+
+    * hooks-routing resolves ``f"{matrix_name}.yaml"`` -- by **file stem**. A
+      file whose internal ``name:`` disagrees with its stem was listed under a
+      name the loader can never resolve: listable, not loadable.
+    * hooks-routing takes the **first** hit in ``[*custom_routing_dirs,
+      bundle routing/]``. Last-write-wins agreed with that only because
+      ``sorted()`` happens to put ``~/.amplifier/cache/...`` before
+      ``~/.amplifier/routing/...``.
+
+    Only the winning file is parsed into the row, so a shadowed file can never
+    supply the description, ``updated:`` date or compatibility count shown for
+    a matrix. A stem whose winner is unparseable is dropped entirely rather
+    than falling back to a file the loader would not read.
+
+    A row survives on exactly the loader's own terms: ``load_matrix()`` accepts
+    any file that parses to a mapping (``"Matrix file must contain a YAML
+    mapping"``) and ``validate_matrix()`` asks for ``general``/``fast`` roles.
+    **Neither reads the YAML's ``name:`` field** -- as of routing-matrix
+    ``972b0ce``, ``matrix_loader.py`` and ``resolver_class.py`` contain no read
+    of it at all. This function used to require it anyway::
+
         if data and "name" in data:
-            matrices[data["name"]] = data
+            matrices[stem] = (data, path)
+
+    which made a matrix the runtime loads and routes through invisible here:
+    absent from ``list`` (contributing to neither the active nor the disabled
+    count) and "not found" in ``show``. Measured on a live host with
+    ``routing.matrix = anthropic-knob-consistent`` in effect and 13 agents
+    routing through it, the CLI reported ``Matrix 'anthropic-knob-consistent'
+    not found`` and ``0 active, 9 disabled`` -- the opposite of the truth, from
+    the tool an operator reaches for precisely when routing is misbehaving.
+
+    ``name:`` is CLI-facing metadata. It is reported when it disagrees with the
+    stem (see :func:`_print_name_stem_note`), and never decides existence.
+
+    Args:
+        matrix_files: Every discovered matrix file.
+        origins: Result of ``resolve_matrix_origins()``, if already computed.
+
+    Returns:
+        ``{stem: (parsed_yaml, winning_path)}``.
+    """
+    winners = resolve_winning_paths(matrix_files, origins)
+
+    matrices: dict[str, tuple[dict[str, Any], Path]] = {}
+    for stem, path in winners.items():
+        data = _load_matrix(path)
+        # The loader's rule, not ours: a non-empty YAML mapping. An empty or
+        # non-mapping file raises in load_matrix(), so it has no runtime
+        # identity to report and must not gain a row here either.
+        if isinstance(data, dict) and data:
+            matrices[stem] = (data, path)
     return matrices
 
 
-def _get_configured_provider_types(settings: AppSettings) -> set[str]:
-    """Get the set of configured provider type names (without 'provider-' prefix).
+def _load_all_matrices(matrix_files: list[Path]) -> dict[str, dict[str, Any]]:
+    """Load all matrix files into a stem -> data dict.
 
-    E.g., {'anthropic', 'openai', 'github-copilot'}
+    The key is the file stem because that is the string every consumer of this
+    dict compares against ``settings.routing.matrix`` -- and that setting is
+    what hooks-routing appends ``.yaml`` to. Keying on the YAML's internal
+    ``name:`` made ``amplifier routing use <name>`` able to write a value the
+    loader cannot resolve.
+    """
+    return {
+        name: data
+        for name, (data, _) in _load_all_matrices_with_paths(matrix_files).items()
+    }
+
+
+def _declared_name(data: Mapping[str, Any]) -> str:
+    """The ``name:`` field inside a matrix YAML (may differ from its stem)."""
+    return str(data.get("name", ""))
+
+
+def _disagreeing_name(data: Mapping[str, Any], stem: str) -> str | None:
+    """The declared ``name:`` when it is present AND differs from *stem*.
+
+    ``None`` covers both "agrees" and "not declared at all", which are the two
+    cases an operator must not be warned about. Absence is not disagreement:
+    the runtime never reads ``name:``, so a file without one is entirely
+    ordinary, and a warning there would send someone looking for a problem
+    that does not exist -- the same wasted trip the "not found" message caused.
+    """
+    if "name" not in data:
+        return None
+    declared = _declared_name(data)
+    return declared if declared != stem else None
+
+
+def _print_matrix_not_found(
+    matrix_name: str,
+    loaded: Mapping[str, tuple[dict[str, Any], Path]],
+) -> None:
+    """Report an unknown matrix, and rescue the ``name:``-vs-filename case.
+
+    Rows are keyed by file stem because that is what hooks-routing resolves.
+    A user who read the old listing (keyed by the YAML's internal ``name:``)
+    may type that name instead; rather than the bare "not found" they get told
+    which filename actually carries it.
+    """
+    available = ", ".join(sorted(loaded.keys())) if loaded else "none"
+    console.print(
+        f"[red]Matrix '{matrix_name}' not found.[/red] Available: {available}"
+    )
+
+    by_declared = [
+        stem
+        for stem, (data, _) in loaded.items()
+        if _declared_name(data) == matrix_name
+    ]
+    if by_declared:
+        console.print(
+            f"[yellow]'{matrix_name}' is the 'name:' inside "
+            f"{', '.join(sorted(by_declared))}.yaml — routing resolves by "
+            f"filename, so use: {sorted(by_declared)[0]}[/yellow]"
+        )
+
+
+def _print_name_stem_note(mismatched: list[tuple[str, str]]) -> None:
+    """Report every row whose YAML ``name:`` disagrees with its filename.
+
+    Silent on the normal case, so an agreeing tree's output is unchanged.
+    """
+    if not mismatched:
+        return
+
+    count = len(mismatched)
+    noun = "matrix declares a" if count == 1 else "matrices declare a"
+    console.print(
+        f"[yellow]⚠ {count} {noun} 'name:' that differs from its filename — "
+        f"routing resolves by filename:[/yellow]"
+    )
+    for stem, declared in mismatched:
+        console.print(
+            f"    [green]resolves as[/green]  {stem}"
+            f"    [dim](file says name: {declared})[/dim]",
+            soft_wrap=True,
+        )
+    console.print()
+
+
+def _display_path(path: Path) -> str:
+    """Render a path with ``~`` for the home directory, for readable output.
+
+    The ``~/`` abbreviation is a POSIX-style spelling, so the remainder is
+    rendered with forward slashes on every platform (``as_posix``). Without
+    that, Windows produced the mixed form ``~/.amplifier\\routing\\openai.yaml``
+    -- the separator switched mid-path -- in `routing list`/`show` output and
+    in the JSON ``matrix_file`` field, which the CLI's own help text spells as
+    ``~/.amplifier/routing/...``. A path outside the home directory is
+    returned as-is, in its native form, because it is not being abbreviated.
+    """
+    try:
+        return f"~/{path.relative_to(Path.home()).as_posix()}"
+    except ValueError:
+        return str(path)
+
+
+def _shadow_label(origin: Any) -> str:
+    """Short marker text naming what kind of file this matrix suppresses."""
+    sources = sorted({src for _, src in origin.shadowed})
+    return "/".join(sources) if sources else "matrix"
+
+
+def _print_shadowing_footer(shadowed: list[tuple[str, Any]]) -> None:
+    """Print the shadowing relationships: winner path, then what it suppresses.
+
+    Only called when at least one matrix is shadowed, so an unshadowed host
+    sees exactly the output it saw before.
+    """
+    if not shadowed:
+        return
+
+    count = len(shadowed)
+    noun = "matrix is" if count == 1 else "matrices are"
+    console.print(
+        f"[yellow]⚠ {count} {noun} shadowed — only the 'in use' file is loaded:[/yellow]"
+    )
+    for name, origin in shadowed:
+        console.print(f"  [bold]{name}[/bold]")
+        _print_origin_paths(origin)
+    console.print()
+
+
+def _print_origin_paths(origin: Any) -> None:
+    """Print the winning path, then each path it suppresses, one per line.
+
+    ``soft_wrap`` keeps Rich from reflowing a long absolute path into the
+    middle of the label column.
+    """
+    winner = _display_path(origin.path) if origin.path else "(none)"
+    console.print(f"    [green]in use[/green]      {winner}", soft_wrap=True)
+    for path, source in origin.shadowed:
+        console.print(
+            f"    [red]suppressed[/red]  {_display_path(path)}  [dim]({source})[/dim]",
+            soft_wrap=True,
+        )
+
+
+def _provider_family_aliases() -> dict[str, tuple[str, ...]]:
+    """The routing hook's family-alias table, or ``{}`` if the hook isn't importable.
+
+    Read from the hook module itself so this display can never disagree with
+    what the resolver actually does at routing time -- the table has exactly
+    one home. The hook is editable-installed from the bundle cache, so the
+    import succeeds on any host that has ever loaded the routing-matrix
+    bundle; on a clean install before that first fetch it degrades to "no
+    aliases", which is the pre-alias behaviour, not an error.
+    """
+    try:
+        from amplifier_module_hooks_routing.resolver import PROVIDER_FAMILY_ALIASES
+    except Exception:  # pragma: no cover - import environment dependent
+        return {}
+    return dict(PROVIDER_FAMILY_ALIASES)
+
+
+def _get_configured_provider_types(settings: AppSettings) -> set[str]:
+    """Get the set of configured provider identifiers a matrix candidate may reference.
+
+    Includes both the bare module type (without 'provider-' prefix) AND each
+    provider's instance `id:`, when set. Matrix candidates can legitimately
+    reference a provider either way -- by bare module type (single-instance
+    providers) or by instance id (multi-instance disambiguation, e.g. two
+    provider-chat-completions entries named "qwen-3.6" and "ornith") -- and
+    both forms must be recognized as "configured" here to match how
+    find_provider_by_type() resolves candidates at actual routing time.
+
+    ALSO includes every family name a configured module SATISFIES via the
+    hook's ``PROVIDER_FAMILY_ALIASES``. ``openai-chatgpt`` (the ChatGPT-
+    subscription backend) satisfies ``provider: openai`` at routing time, so a
+    ChatGPT-only user must see the openai candidates as configured here too --
+    before this, `routing show` told exactly that user "not configured" for
+    every openai role while the session routed them fine.
+
+    E.g., {'anthropic', 'openai', 'github-copilot', 'ornith', 'qwen-3.6'}
     """
     providers = settings.get_provider_overrides()
     types: set[str] = set()
@@ -172,6 +422,14 @@ def _get_configured_provider_types(settings: AppSettings) -> set[str]:
             types.add(module.removeprefix("provider-"))
         else:
             types.add(module)
+        provider_id = p.get("id")
+        if provider_id:
+            types.add(provider_id)
+
+    # A configured alias module satisfies its canonical family name.
+    for canonical, aliases in _provider_family_aliases().items():
+        if any(alias in types for alias in aliases):
+            types.add(canonical)
     return types
 
 
@@ -194,18 +452,171 @@ def _check_compatibility(
     return covered, total
 
 
+def _best_glob_match(pattern: str, models: list[str]) -> str | None:
+    """Use Foundation's public matcher, whether or not the hook is installed."""
+    return select_model_pattern(pattern, models)
+
+
+# Wall-clock cap on ONE provider's live model listing, in seconds.
+#
+# Why a cap and not just "let it fail": a provider with no usable credentials
+# does not fail fast -- provider-anthropic, for one, retries list_models() up
+# to 5 times with backoff (its __init__.py: max_retries=5), which measured at
+# ~35s per provider. `show` is a display command; a user with one dead key
+# must not wait half a minute per role for it. Anything that misses the cap is
+# reported as UNVERIFIED, exactly like a provider that could not be listed at
+# all. Override with AMPLIFIER_ROUTING_LIST_TIMEOUT (seconds) when a slow but
+# healthy backend needs more.
+_LIVE_LIST_TIMEOUT_S = 6.0
+
+
+def _list_models_bounded(selector: str, settings: AppSettings) -> list[str] | None:
+    """`_list_models_for_provider` with a hard wall-clock cap.
+
+    Runs the listing on a worker thread and abandons it on timeout. The thread
+    is left to finish on its own (``shutdown(wait=False)``) -- for a CLI that
+    is about to exit that is the right trade, and it cannot leak into the
+    process's own event loop because the listing helper builds its own.
+    Returns ``None`` on timeout, the same "could not list" value the helper
+    itself uses for every other failure.
+    """
+    import concurrent.futures
+    import os
+
+    try:
+        timeout = float(
+            os.environ.get("AMPLIFIER_ROUTING_LIST_TIMEOUT", _LIVE_LIST_TIMEOUT_S)
+        )
+    except ValueError:
+        timeout = _LIVE_LIST_TIMEOUT_S
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        future = pool.submit(_list_models_for_provider, selector, settings)
+        return future.result(timeout=timeout)
+    except concurrent.futures.TimeoutError:
+        logger.debug(
+            "list_models() for %r exceeded %.1fs; treating as unverified",
+            selector,
+            timeout,
+        )
+        return None
+    except Exception:
+        return None
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+class _LiveModels:
+    """Memoized live ``list_models()`` per matrix provider name, for `show`.
+
+    WHY `show` NEEDS THIS. "Configured" is a property of the PROVIDER; a
+    candidate's model is a GLOB that must also match something that provider
+    actually lists. `show` used to mark a candidate active on provider presence
+    alone, so it claimed models the session could not serve -- measured
+    2026-09-07 in a DTU with only `gpt-5.6-terra` configured: `fast -> *
+    openai / gpt-?.?-luna <- active`, a model nothing would resolve.
+
+    One ``list_models()`` per DISTINCT matrix provider name, fetched lazily
+    (only for candidates that are actually evaluated) and memoized across
+    roles, so a typical matrix costs a handful of calls, not one per candidate.
+    Alias-aware: a `provider: openai` candidate lists models from whichever
+    openai-family backend is configured, canonical first -- the same
+    preference the resolver applies.
+
+    Honest about what it could not check: a provider whose list could not be
+    fetched (offline, no key, module not installed) is UNVERIFIED,
+    never "no match". Unverified candidates render exactly as before this
+    class existed, and `show` names them once in a footer.
+    """
+
+    def __init__(self, settings: AppSettings) -> None:
+        self._settings = settings
+        self._cache: dict[str, list[str] | None] = {}
+        self.unverified: set[str] = set()
+
+    def _configured_selector(self, provider: str) -> str | None:
+        """The configured provider (type or instance) a candidate name resolves to.
+
+        Canonical name first, then its family aliases -- mirrors the resolver.
+        Checks against the RAW configured names (module types + instance ids),
+        not the alias-expanded set `_get_configured_provider_types` returns:
+        with only `openai-chatgpt` configured that set contains "openai" too,
+        and listing models from a provider entry that does not exist would
+        silently return [] and mark every openai candidate unverified.
+        """
+        raw: set[str] = set()
+        for p in self._settings.get_provider_overrides():
+            module = str(p.get("module", ""))
+            raw.add(module.removeprefix("provider-"))
+            if p.get("id"):
+                raw.add(str(p["id"]))
+        for name in (provider, *_provider_family_aliases().get(provider, ())):
+            if name in raw:
+                return name
+        return None
+
+    def models_for(self, provider: str) -> list[str] | None:
+        if provider in self._cache:
+            return self._cache[provider]
+        selector = self._configured_selector(provider)
+        models: list[str] | None = None
+        if selector is not None:
+            models = _list_models_bounded(selector, self._settings)
+        if models is None:
+            self.unverified.add(provider)
+        self._cache[provider] = models
+        return models
+
+    def resolve(self, provider: str, model: str) -> tuple[str, str | None]:
+        """Return ``(status, resolved_id)``.
+
+        status is ``"active"`` (an exact name, or a glob with a live match),
+        ``"no-match"`` (a glob that matches nothing the provider lists), or
+        ``"unverified"`` (the list could not be fetched -- treated as active,
+        exactly as before, and named in the footer).
+        """
+        if not _is_glob(model):
+            # The resolver passes exact names straight to the API without
+            # consulting list_models(); so does this.
+            return "active", model
+        models = self.models_for(provider)
+        if models is None:
+            return "unverified", None
+        best = _best_glob_match(model, models)
+        return ("active", best) if best else ("no-match", None)
+
+    def print_footer(self) -> None:
+        if not self.unverified:
+            return
+        console.print(
+            f"\n[dim]Model lists not fetched for: {', '.join(sorted(self.unverified))} "
+            f"-- their globs are shown as configured but not verified live.[/dim]"
+        )
+
+
 def _resolve_role(
-    role_config: dict[str, Any], provider_types: set[str]
+    role_config: dict[str, Any],
+    provider_types: set[str],
+    live: _LiveModels | None = None,
 ) -> tuple[str | None, str | None]:
     """Resolve a role to its first matching candidate.
 
     Returns (model_pattern, provider_type) or (None, None) if unresolvable.
+    With *live*, a configured candidate whose glob matches no live model is
+    skipped -- the resolver would skip it too -- so the winner shown is the
+    winner the session gets. Without *live* (the compatibility counts in
+    `routing list`, which must stay offline-fast) this is provider-presence
+    only, byte-identical to before.
     """
     candidates = role_config.get("candidates", [])
     for candidate in candidates:
         provider = candidate.get("provider", "")
-        if provider in provider_types:
-            return candidate.get("model", "?"), provider
+        if provider not in provider_types:
+            continue
+        model = candidate.get("model", "?")
+        if live is not None and live.resolve(provider, model)[0] == "no-match":
+            continue
+        return model, provider
     return None, None
 
 
@@ -239,8 +650,16 @@ def routing_list(compact: bool, detailed: bool, fmt: str):
         )
         return
 
-    matrices = _load_all_matrices(matrix_files)
-    if not matrices:
+    # Shadowing provenance, derived from hooks-routing's own
+    # resolve_matrix_source() -- never from a search order re-derived here.
+    # An empty dict means "provenance unknown" (bundle too old / unreachable),
+    # NOT "nothing is shadowed", so no marker is drawn in that case.
+    # It is resolved BEFORE the matrices are loaded because it also decides
+    # which file each row is loaded FROM.
+    origins = resolve_matrix_origins(matrix_files)
+
+    loaded = _load_all_matrices_with_paths(matrix_files, origins)
+    if not loaded:
         console.print("[yellow]No valid routing matrices found.[/yellow]")
         return
 
@@ -253,7 +672,9 @@ def routing_list(compact: bool, detailed: bool, fmt: str):
     renderer = ItemRenderer(console)
 
     items: list[dict[str, Any]] = []
-    for name, data in sorted(matrices.items()):
+    shadowed: list[tuple[str, Any]] = []
+    mismatched: list[tuple[str, str]] = []
+    for name, (data, source_path) in sorted(loaded.items()):
         is_active = name == active_matrix
         description = data.get("description", "")
         updated = str(data.get("updated", ""))
@@ -263,18 +684,42 @@ def routing_list(compact: bool, detailed: bool, fmt: str):
             covered, total = _check_compatibility(data, provider_types)
             compat_str = f"{covered}/{total} roles"
 
-        items.append(
-            {
-                "name": ("→ " if is_active else "  ") + name,
-                "enabled": is_active,
-                "behaviors": ["active" if is_active else "available"],
-                "config_summary": {
-                    "description": description,
-                    "compatibility": compat_str,
-                    "updated": updated,
-                },
-            }
-        )
+        origin = origins.get(source_path.stem)
+        is_shadowing = origin is not None and origin.is_shadowed
+        declared = _disagreeing_name(data, name)
+        name_disagrees = declared is not None
+
+        config_summary: dict[str, Any] = {
+            "description": description,
+            "compatibility": compat_str,
+            "updated": updated,
+        }
+        item: dict[str, Any] = {
+            "name": ("→ " if is_active else "  ")
+            + name
+            + (f"  ⚠ shadows {_shadow_label(origin)}" if is_shadowing else "")
+            + (f"  ⚠ file says name: {declared}" if name_disagrees else ""),
+            "enabled": is_active,
+            "behaviors": ["active" if is_active else "available"],
+            "config_summary": config_summary,
+        }
+        # The row key is the file stem -- what hooks-routing resolves and what
+        # `routing use` must write. `declared_name` is reported alongside so a
+        # disagreement is visible instead of silently keying on the wrong one.
+        item["matrix_file"] = _display_path(source_path)
+        if declared is not None:
+            mismatched.append((name, declared))
+            config_summary["declared_name"] = declared
+
+        if is_shadowing:
+            shadowed.append((name, origin))
+            config_summary["shadows"] = ", ".join(
+                _display_path(p) for p, _ in origin.shadowed
+            )
+            # Provenance payload, verbatim from hooks-routing's MatrixSource.
+            item["routing_source"] = origin.to_dict()
+
+        items.append(item)
 
     if fmt == "json":
         renderer.render_json(items)
@@ -283,6 +728,8 @@ def routing_list(compact: bool, detailed: bool, fmt: str):
     renderer.render(
         items, view=view, category="routing", section_title="routing matrices"
     )
+    _print_shadowing_footer(shadowed)
+    _print_name_stem_note(mismatched)
 
 
 # ============================================================
@@ -303,13 +750,11 @@ def routing_use(matrix_name: str, scope: str):
     validate_scope_cli(scope)
     settings = _get_settings()
     matrix_files = _discover_matrix_files()
-    matrices = _load_all_matrices(matrix_files)
+    loaded = _load_all_matrices_with_paths(matrix_files)
+    matrices = {name: data for name, (data, _) in loaded.items()}
 
     if matrix_name not in matrices:
-        available = ", ".join(sorted(matrices.keys())) if matrices else "none"
-        console.print(
-            f"[red]Matrix '{matrix_name}' not found.[/red] Available: {available}"
-        )
+        _print_matrix_not_found(matrix_name, loaded)
         return
 
     settings.set_routing_matrix(matrix_name, scope=cast(Scope, scope))
@@ -318,7 +763,7 @@ def routing_use(matrix_name: str, scope: str):
     )
 
     # Show the effective resolution as a preview
-    _show_matrix_resolution(matrices[matrix_name], settings)
+    _show_matrix_resolution(matrices[matrix_name], settings, matrix_name)
 
 
 # ============================================================
@@ -337,7 +782,9 @@ def routing_show(matrix_name: str | None, compact: bool, detailed: bool, fmt: st
     """
     settings = _get_settings()
     matrix_files = _discover_matrix_files()
-    matrices = _load_all_matrices(matrix_files)
+    origins = resolve_matrix_origins(matrix_files)
+    loaded = _load_all_matrices_with_paths(matrix_files, origins)
+    matrices = {name: data for name, (data, _) in loaded.items()}
 
     if not matrices:
         console.print("[yellow]No routing matrices found.[/yellow]")
@@ -349,32 +796,80 @@ def routing_show(matrix_name: str | None, compact: bool, detailed: bool, fmt: st
         matrix_name = routing_config.get("matrix", "balanced")
 
     if matrix_name not in matrices:
-        available = ", ".join(sorted(matrices.keys()))
-        console.print(
-            f"[red]Matrix '{matrix_name}' not found.[/red] Available: {available}"
-        )
+        _print_matrix_not_found(matrix_name, loaded)
         return
 
     view = resolve_view(
         ("routing", "show"), compact_flag=compact, detailed_flag=detailed
     )
-    matrix_data = matrices[matrix_name]
+    matrix_data, source_path = loaded[matrix_name]
+    origin = origins.get(source_path.stem)
 
     if fmt == "json":
         renderer = ItemRenderer(console)
-        renderer.render_json({"matrix": matrix_name, "data": matrix_data})
+        payload: dict[str, Any] = {"matrix": matrix_name, "data": matrix_data}
+        payload["matrix_file"] = _display_path(source_path)
+        if origin is not None and origin.is_shadowed:
+            payload["routing_source"] = origin.to_dict()
+        renderer.render_json(payload)
         return
 
-    # detailed view → full waterfall; regular/compact → resolved routing
+    _print_shadowing_note(origin)
+    declared = _disagreeing_name(matrix_data, matrix_name)
+    if declared is not None:
+        _print_name_stem_note([(matrix_name, declared)])
+
+    # detailed view → full waterfall; regular/compact → resolved routing.
+    # `matrix_name` is the file stem the runtime resolved, so the heading names
+    # the identity in effect rather than the YAML's own `name:` field.
     if view == "detailed":
-        _show_matrix_details(matrix_data, settings)
+        _show_matrix_details(matrix_data, settings, matrix_name)
     else:
-        _show_matrix_resolution(matrix_data, settings)
+        _show_matrix_resolution(matrix_data, settings, matrix_name)
 
 
-def _show_matrix_resolution(matrix_data: dict[str, Any], settings: AppSettings) -> None:
+def _print_shadowing_note(origin: Any) -> None:
+    """Name the file in use and what it suppresses, for one matrix.
+
+    Prints nothing at all when the matrix is not shadowed (or when provenance
+    is unavailable), so unshadowed output is unchanged.
+    """
+    if origin is None or not origin.is_shadowed:
+        return
+
+    console.print(
+        f"\n[yellow]⚠ '{origin.name}' shadows a {_shadow_label(origin)} matrix "
+        f"of the same name — only the 'in use' file is loaded:[/yellow]"
+    )
+    _print_origin_paths(origin)
+    console.print()
+
+
+def _resolved_identity(matrix_data: Mapping[str, Any], stem: str | None) -> str:
+    """What to call this matrix in a heading.
+
+    *stem* -- the file stem the runtime resolved -- wins whenever the caller
+    knows it, because that is the identity in effect: it is what
+    ``routing.matrix`` holds and what ``resolve_matrix_source()`` appends
+    ``.yaml`` to. Titling by the YAML's own ``name:`` printed a string the
+    runtime never reads, which for a file carrying no ``name:`` rendered as
+    the actively misleading ``Matrix: unknown``.
+
+    ``None`` is for the one caller with no stem to offer -- the unsaved
+    working copy inside ``routing edit`` -- which keeps its previous heading.
+    """
+    if stem is not None:
+        return stem
+    return str(matrix_data.get("name", "unknown"))
+
+
+def _show_matrix_resolution(
+    matrix_data: dict[str, Any],
+    settings: AppSettings,
+    stem: str | None = None,
+) -> None:
     """Display a role-by-role resolution table for a matrix."""
-    matrix_name = matrix_data.get("name", "unknown")
+    matrix_name = _resolved_identity(matrix_data, stem)
     provider_types = _get_configured_provider_types(settings)
 
     roles = matrix_data.get("roles", {})
@@ -387,14 +882,42 @@ def _show_matrix_resolution(matrix_data: dict[str, Any], settings: AppSettings) 
     table.add_column("Model", style="green")
     table.add_column("Provider")
 
-    for role_name, role_config in roles.items():
-        model, provider_type = _resolve_role(role_config, provider_types)
-        if model and provider_type:
-            table.add_row(role_name, model, provider_type)
-        else:
-            table.add_row(role_name, "[yellow]⚠ (no provider)[/yellow]", "[dim]-[/dim]")
+    live = _LiveModels(settings)
+    rows: list[tuple[str, str, str]] = []
+    with console.status(
+        "[dim]Checking globs against live model lists...[/dim]", spinner="dots"
+    ):
+        for role_name, role_config in roles.items():
+            model, provider_type = _resolve_role(role_config, provider_types, live)
+            if model and provider_type:
+                status, resolved = live.resolve(provider_type, model)
+                shown = (
+                    f"{model} → {resolved}"
+                    if status == "active" and resolved and resolved != model
+                    else model
+                )
+                rows.append((role_name, shown, provider_type))
+            elif any(
+                c.get("provider", "") in provider_types
+                for c in role_config.get("candidates", [])
+            ):
+                # A provider IS configured; no candidate glob matches what it lists.
+                rows.append(
+                    (
+                        role_name,
+                        "[yellow]⚠ (no matching model)[/yellow]",
+                        "[dim]-[/dim]",
+                    )
+                )
+            else:
+                rows.append(
+                    (role_name, "[yellow]⚠ (no provider)[/yellow]", "[dim]-[/dim]")
+                )
+    for row in rows:
+        table.add_row(*row)
 
     console.print(table)
+    live.print_footer()
 
     # Show provider summary
     if provider_types:
@@ -416,13 +939,17 @@ def _show_matrix_resolution(matrix_data: dict[str, Any], settings: AppSettings) 
         )
 
 
-def _show_matrix_details(matrix_data: dict[str, Any], settings: AppSettings) -> None:
+def _show_matrix_details(
+    matrix_data: dict[str, Any],
+    settings: AppSettings,
+    stem: str | None = None,
+) -> None:
     """Display the full candidate waterfall for a routing matrix.
 
     Shows every candidate for each role with ★/✓/✗ indicators based on
     whether the provider is configured, and highlights the active winner.
     """
-    name = matrix_data.get("name", "unknown")
+    name = _resolved_identity(matrix_data, stem)
     description = matrix_data.get("description", "")
     updated = str(matrix_data.get("updated", ""))
 
@@ -435,6 +962,7 @@ def _show_matrix_details(matrix_data: dict[str, Any], settings: AppSettings) -> 
 
     provider_types = _get_configured_provider_types(settings)
     roles = matrix_data.get("roles", {})
+    live = _LiveModels(settings)
 
     for role_name, role_config in roles.items():
         role_desc = role_config.get("description", "")
@@ -445,6 +973,7 @@ def _show_matrix_details(matrix_data: dict[str, Any], settings: AppSettings) -> 
 
         candidates = role_config.get("candidates", [])
         winner_found = False
+        any_configured = False
 
         for candidate in candidates:
             provider = candidate.get("provider", "")
@@ -459,12 +988,30 @@ def _show_matrix_details(matrix_data: dict[str, Any], settings: AppSettings) -> 
                 config_str = f"  [dim]\\[{pairs}][/dim]"
 
             is_configured = provider in provider_types
+            any_configured = any_configured or is_configured
+            status, resolved = (
+                live.resolve(provider, model)
+                if is_configured
+                else ("unconfigured", None)
+            )
 
-            if is_configured and not winner_found:
+            if status == "no-match":
+                # The provider is here; nothing it lists matches this glob. The
+                # resolver would fall through, and so does this display.
+                line = (
+                    f"    [dim]✗ {provider} / {model}[/dim]"
+                    f"{config_str}  [yellow]no model matches this glob[/yellow]"
+                )
+            elif is_configured and not winner_found:
                 winner_found = True
+                tail = (
+                    f" ({resolved})"
+                    if status == "active" and resolved and resolved != model
+                    else ""
+                )
                 line = (
                     f"    [green]★ {provider} / {model}[/green]"
-                    f"{config_str}  [green]← active[/green]"
+                    f"{config_str}  [green]← active{tail}[/green]"
                 )
             elif is_configured:
                 line = f"    [dim]✓ {provider} / {model}[/dim]{config_str}"
@@ -477,9 +1024,17 @@ def _show_matrix_details(matrix_data: dict[str, Any], settings: AppSettings) -> 
             console.print(line)
 
         if not winner_found:
-            console.print(
-                "    [yellow]⚠ No configured provider can serve this role[/yellow]"
-            )
+            if any_configured:
+                console.print(
+                    "    [yellow]⚠ A provider is configured but none of its models "
+                    "matches any candidate glob[/yellow]"
+                )
+            else:
+                console.print(
+                    "    [yellow]⚠ No configured provider can serve this role[/yellow]"
+                )
+
+    live.print_footer()
 
 
 # ============================================================
@@ -552,7 +1107,9 @@ def routing_manage_loop(settings: AppSettings, scope: Scope = "global") -> Scope
 
             # 3. Show current resolution table
             if active_matrix in matrices:
-                _show_matrix_resolution(matrices[active_matrix], settings)
+                _show_matrix_resolution(
+                    matrices[active_matrix], settings, active_matrix
+                )
 
         # 4. Actions menu
         console.print("\n  Actions:")
@@ -634,7 +1191,7 @@ def _manage_view_matrix(
         num = int(num_str)
         if 1 <= num <= len(matrix_names):
             name = matrix_names[num - 1]
-            _show_matrix_details(matrices[name], settings)
+            _show_matrix_details(matrices[name], settings, name)
         else:
             console.print(f"  [red]Invalid number. Enter 1-{len(matrix_names)}.[/red]")
     except ValueError:
@@ -726,8 +1283,8 @@ def save_custom_matrix(
     }
 
     output_path = output_dir / f"{name}.yaml"
-    with open(output_path, "w", encoding="utf-8") as f:
-        yaml.dump(matrix_data, f, default_flow_style=False, sort_keys=False)
+    # Atomic: a routing matrix is registry state every starting session reads.
+    atomic_write_yaml(output_path, matrix_data)
 
     return output_path
 
@@ -737,43 +1294,112 @@ def save_custom_matrix(
 # ============================================================
 
 
+def _provider_type_name(p: dict[str, Any]) -> str:
+    """Strip the 'provider-' prefix from a provider entry's module name."""
+    module = p.get("module", "")
+    return (
+        module.removeprefix("provider-") if module.startswith("provider-") else module
+    )
+
+
 def _get_provider_names(settings: AppSettings) -> list[str]:
-    """Get list of unique configured provider type names."""
+    """Get list of provider selectors for routing matrix candidates.
+
+    Returns the short module type name (e.g. ``"anthropic"``) when exactly
+    one instance of that module is configured -- the common case, and what
+    the routing matrix resolver's type-name mode
+    (``find_provider_by_type()``) expects.
+
+    When MULTIPLE instances of the same module are configured (e.g. two
+    ``provider-chat-completions`` entries with distinct ``id:`` values, such
+    as ``qwen-3.6`` and ``ornith``), the bare type name is ambiguous: the
+    routing matrix resolver has no way to tell which mounted instance a
+    candidate naming just ``"chat-completions"`` should target, and would
+    silently resolve to whichever instance happens to be mounted under that
+    key. In that case each instance's ``id:`` is returned instead, so a
+    saved matrix (see ``save_custom_matrix()``) can address the exact
+    instance via ``find_provider_by_type()``'s instance-ID mode.
+    """
     providers = settings.get_provider_overrides()
+
+    # Count instances per module type first so ambiguous (multi-instance)
+    # types can be told apart from the common single-instance case.
+    type_counts: dict[str, int] = {}
+    for p in providers:
+        name = _provider_type_name(p)
+        if name:
+            type_counts[name] = type_counts.get(name, 0) + 1
+
     seen: set[str] = set()
     names: list[str] = []
     for p in providers:
-        module = p.get("module", "")
-        name = (
-            module.removeprefix("provider-")
-            if module.startswith("provider-")
-            else module
-        )
-        if name and name not in seen:
-            seen.add(name)
-            names.append(name)
+        name = _provider_type_name(p)
+        if not name:
+            continue
+        # Ambiguous (2+ instances of the same module): prefer the instance
+        # id, which is what makes the provider addressable in a matrix.
+        # Falls back to the type name if the instance has no id set -- a
+        # config the CLI can't disambiguate any further than before.
+        selector = p.get("id") or name if type_counts[name] > 1 else name
+        if selector not in seen:
+            seen.add(selector)
+            names.append(selector)
     return names
+
+
+def _resolve_provider_module(provider_selector: str, settings: AppSettings) -> str:
+    """Resolve a provider selector (type name or instance id) to its module id.
+
+    ``_get_provider_names()`` may return an instance id (e.g. ``"ornith"``)
+    instead of a module type name when multiple instances of one module are
+    configured. Model-listing helpers (``get_provider_models()``,
+    ``get_provider_info()``) need the actual module id (e.g.
+    ``"provider-chat-completions"``) to load the right provider
+    implementation -- passing the instance id straight through as
+    ``f"provider-{selector}"`` would look for a nonexistent
+    ``provider-ornith`` module.
+
+    Returns the module id with a ``provider-`` prefix. Falls back to
+    treating ``provider_selector`` as the type name itself when no matching
+    settings entry is found (preserves prior behavior for callers without a
+    matching provider override, e.g. defaults with no explicit config).
+    """
+    for p in settings.get_provider_overrides():
+        module = p.get("module", "")
+        if not module:
+            continue
+        if (
+            p.get("id") == provider_selector
+            or _provider_type_name(p) == provider_selector
+        ):
+            return module if module.startswith("provider-") else f"provider-{module}"
+    return (
+        f"provider-{provider_selector}"
+        if not provider_selector.startswith("provider-")
+        else provider_selector
+    )
 
 
 def _get_provider_config(
     provider_name: str, settings: AppSettings
 ) -> dict[str, Any] | None:
-    """Look up the stored config dict for a provider by type name or module name.
+    """Look up the stored config dict for a provider by type name, module name,
+    or instance id.
 
-    Accepts either the short type name (e.g. ``"anthropic"``) or the full module
-    name (e.g. ``"provider-anthropic"``).  Returns the provider's ``config``
-    sub-dict, or ``None`` if no matching provider is found.
+    Accepts the short type name (e.g. ``"anthropic"``), the full module name
+    (e.g. ``"provider-anthropic"``), or an instance ``id:`` (e.g.
+    ``"ornith"`` -- the selector _get_provider_names() returns for one of
+    multiple configured instances of the same module).  Returns the
+    provider's ``config`` sub-dict, or ``None`` if no matching provider is
+    found.
+
+    Delegates matching (including ambiguous-instance priority tie-break) to
+    the shared resolve_provider_entry() -- see provider_manager.py.
     """
-    for p in settings.get_provider_overrides():
-        p_module = p.get("module", "")
-        p_type = (
-            p_module.removeprefix("provider-")
-            if p_module.startswith("provider-")
-            else p_module
-        )
-        if p_type == provider_name or p_module == provider_name:
-            return p.get("config", {})
-    return None
+    entry = resolve_provider_entry(settings.get_provider_overrides(), provider_name)
+    if entry is None:
+        return None
+    return entry.get("config", {})
 
 
 def _build_model_cache(
@@ -787,7 +1413,13 @@ def _build_model_cache(
         for pname in provider_names:
             try:
                 cfg = _get_provider_config(pname, settings)
-                models = get_provider_models(pname, collected_config=cfg)
+                # pname may be an instance id (e.g. "ornith") when multiple
+                # instances of one module are configured -- resolve to the
+                # actual module id so the right provider implementation is
+                # loaded for model listing. The cache stays keyed by the
+                # original pname so downstream lookups by display name work.
+                provider_id = _resolve_provider_module(pname, settings)
+                models = get_provider_models(provider_id, collected_config=cfg)
                 model_cache[pname] = models
             except Exception:
                 model_cache[pname] = []
@@ -803,7 +1435,7 @@ def _build_model_cache(
 
 def _list_models_for_provider(
     provider_name: str, settings: AppSettings | None = None
-) -> list[str]:
+) -> list[str] | None:
     """List available models for a provider. Returns model name strings.
 
     If settings is provided, looks up the provider's config (API keys, base_url, etc.)
@@ -815,10 +1447,32 @@ def _list_models_for_provider(
         collected_config = (
             _get_provider_config(provider_name, settings) if settings else None
         )
-        models = get_provider_models(provider_name, collected_config=collected_config)
-        return [str(getattr(m, "name", m)) for m in models]
+        # provider_name may be an instance id (e.g. "ornith") when multiple
+        # instances of one module are configured -- resolve to the actual
+        # module id so the right provider implementation is loaded.
+        provider_id = (
+            _resolve_provider_module(provider_name, settings)
+            if settings
+            else (
+                f"provider-{provider_name}"
+                if not provider_name.startswith("provider-")
+                else provider_name
+            )
+        )
+        models = get_provider_models(
+            provider_id, collected_config=collected_config, require_catalog=True
+        )
+        # ModelInfo's identifier is `.id`, not `.name`. This helper had no
+        # caller until `_LiveModels` arrived, so the old `getattr(m, "name",
+        # m)` -- which fell through to str(m) and returned the whole dataclass
+        # repr (`"id='gpt-5.6-terra' display_name=..."`) -- went unnoticed: a
+        # list of reprs matches no glob, and every live-verified candidate
+        # showed "no model matches". Measured on this host, 2026-09-07.
+        return [
+            str(getattr(m, "id", None) or getattr(m, "name", None) or m) for m in models
+        ]
     except Exception:
-        return []
+        return None
 
 
 def _prompt_provider_and_model(
@@ -865,8 +1519,15 @@ def _prompt_provider_and_model(
 
     from ..provider_config_utils import _prompt_model_selection
 
+    # provider may be an instance id (e.g. "ornith") when multiple instances
+    # of one module are configured -- resolve to the actual module id so the
+    # right provider implementation is loaded for model listing.
     provider_id = (
-        f"provider-{provider}" if not provider.startswith("provider-") else provider
+        _resolve_provider_module(provider, settings)
+        if settings
+        else (
+            f"provider-{provider}" if not provider.startswith("provider-") else provider
+        )
     )
     selected = _prompt_model_selection(
         provider_id,
@@ -961,9 +1622,10 @@ def _edit_role(
         else None
     )
 
-    provider_id = (
-        f"provider-{provider}" if not provider.startswith("provider-") else provider
-    )
+    # provider may be an instance id (e.g. "ornith") when multiple instances
+    # of one module are configured -- resolve to the actual module id so the
+    # right provider implementation is loaded for model listing.
+    provider_id = _resolve_provider_module(provider, settings)
     selected_model = _prompt_model_selection(
         provider_id,
         default_model=default_model,
@@ -993,21 +1655,11 @@ def _edit_role(
             description = field_dict.get("description", "")
 
             # Check show_when conditions (simple key=value evaluation)
-            show_when = field_dict.get("show_when")
-            if show_when:
-                should_show = True
-                for sw_key, sw_val in show_when.items():
-                    current_val = str(candidate_config.get(sw_key, ""))
-                    if sw_val.startswith("contains:"):
-                        if sw_val[9:] not in current_val:
-                            should_show = False
-                    elif sw_val.startswith("not_contains:"):
-                        if sw_val[13:] in current_val:
-                            should_show = False
-                    elif current_val != sw_val:
-                        should_show = False
-                if not should_show:
-                    continue
+            # The selected model lives alongside config in a routing candidate,
+            # but model-dependent fields still need it to evaluate show_when.
+            predicate_context = {**candidate_config, "default_model": selected_model}
+            if not _should_show_field(field_dict, predicate_context):
+                continue
 
             try:
                 if description:
@@ -1066,7 +1718,7 @@ def _pick_base_matrix(
     active_matrix = routing_config.get("matrix", "balanced")
 
     # Custom matrices live under ~/.amplifier/routing/
-    custom_dir = Path.home() / ".amplifier" / "routing"
+    custom_dir = get_amplifier_home() / "routing"
 
     matrix_names = sorted(matrices.keys())
 
@@ -1282,7 +1934,7 @@ def _routing_create_interactive(settings: AppSettings) -> None:
         )
         return
 
-    output_dir = Path.home() / ".amplifier" / "routing"
+    output_dir = get_amplifier_home() / "routing"
     saved = save_custom_matrix(matrix_name, assignments, output_dir)
     console.print(f"\n[green]\u2713 Saved to {saved}[/green]")
 
@@ -1488,7 +2140,7 @@ def _routing_edit_matrix(settings: AppSettings) -> None:
         )
         return
 
-    output_dir = Path.home() / ".amplifier" / "routing"
+    output_dir = get_amplifier_home() / "routing"
     output_file = output_dir / f"{matrix_name}.yaml"
 
     # Check for overwrite
@@ -1526,8 +2178,8 @@ def _routing_edit_matrix(settings: AppSettings) -> None:
     }
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    with open(output_file, "w", encoding="utf-8") as f:
-        yaml.safe_dump(matrix_data, f, default_flow_style=False, sort_keys=False)
+    # Atomic: a routing matrix is registry state every starting session reads.
+    atomic_write_yaml(output_file, matrix_data)
 
     console.print(f"\n[green]\u2713 Saved to {output_file}[/green]")
 

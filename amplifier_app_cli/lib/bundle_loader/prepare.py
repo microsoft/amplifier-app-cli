@@ -10,18 +10,55 @@ modules from git sources before session creation.
 from __future__ import annotations
 
 import logging
+import os
 import re
+from collections.abc import Callable
+from copy import copy
 from typing import TYPE_CHECKING
-from typing import Callable
 
-from amplifier_foundation import Bundle
-from amplifier_foundation import load_bundle
+from amplifier_foundation import Bundle, load_bundle
 from amplifier_foundation.bundle import PreparedBundle
 
 if TYPE_CHECKING:
     from amplifier_app_cli.lib.bundle_loader.discovery import AppBundleDiscovery
 
 logger = logging.getLogger(__name__)
+
+# App-layer POLICY: a module that fails to download or activate aborts session
+# startup instead of being silently dropped.
+#
+# Foundation deliberately defaults to strict=False -- it is a library and cannot
+# know whether a partial bundle is acceptable to its caller. For the CLI it is
+# not: a session that starts without a tool the user's bundle declared is a
+# session that will fail later, further from the cause, in a way the user reads
+# as "the model ignored me" rather than "a download failed".
+#
+# Escape hatch, not a preference: converting a soft failure into a hard one can
+# block a user entirely (a proxy that blocks one module host, a repo that went
+# private). This env var lets them keep working while they fix the real problem.
+_ALLOW_PARTIAL_ENV = "AMPLIFIER_ALLOW_PARTIAL_BUNDLE"
+
+# These are @mentions rather than loaded content so foundation's system-prompt
+# factory can resolve them against the current home and session working
+# directory on every request.
+_AGENTS_INSTRUCTION_TAIL = "@~/.amplifier/AGENTS.md\n@.amplifier/AGENTS.md"
+
+
+def _append_agents_instruction_tail(instruction: str | None) -> str:
+    """Return instruction with the CLI's optional AGENTS.md mentions at its tail."""
+    if not instruction:
+        return _AGENTS_INSTRUCTION_TAIL
+    return f"{instruction}\n\n{_AGENTS_INSTRUCTION_TAIL}"
+
+
+def _activation_is_strict() -> bool:
+    """Whether module activation failures should abort session startup."""
+    return os.environ.get(_ALLOW_PARTIAL_ENV, "").strip().lower() not in (
+        "1",
+        "true",
+        "yes",
+    )
+
 
 
 # A "namespace:path" include (e.g. "foo:behaviors/extra") is a reference
@@ -43,6 +80,98 @@ def _is_namespace_path(source: str) -> bool:
     return bool(_NAMESPACE_PATH_PATTERN.match(source))
 
 
+def _preserve_root_instruction(
+    composed: Bundle,
+    *,
+    root_instruction: str | None,
+    composed_bundle: Bundle,
+    behavior_uri: str,
+) -> None:
+    """Keep the user's bundle in charge of the system prompt.
+
+    THE DEFECT THIS EXISTS TO PREVENT
+    ---------------------------------
+    ``Bundle.compose()`` documents *"instruction: later replaces earlier"* and
+    implements exactly that (foundation ``bundle/_dataclass.py``)::
+
+        # Instruction: later replaces
+        if other.instruction:
+            result.instruction = other.instruction
+
+    Every other section of ``compose()`` merges, accumulates, or namespaces:
+    ``session``/``spawn`` deep-merge, ``providers``/``tools``/``hooks`` merge by
+    module id, ``context`` accumulates under a bundle prefix, ``agents``
+    updates by name.  ``instruction`` is the ONLY field whose earlier value is
+    destroyed rather than combined -- which is why this guard is scoped to that
+    one field and nothing else.
+
+    Here the user's chosen bundle is ``self`` and app-level behaviors are
+    ``others``, so a behavior whose ``bundle.md`` carries a markdown body
+    silently took over the system prompt.  Measured on the reporting host: 54
+    of 54 ``anchors-amp-dev`` sessions since 2026-08-26 ran with
+    ``amplifier-bundle-notify``'s README as their entire system prompt, and the
+    root's own body -- the single line ``@anchors-amp-dev:context/system.md``
+    -- never reached the model.  The @mention was never even resolved, because
+    the text carrying it was gone before mention expansion ran.
+
+    Notify is only the bundle that fires today.  ``_build_notification_behaviors()``
+    composes the notify ROOT bundle deliberately ("a minimal marker that just
+    identifies the repo"), and that root ``bundle.md`` has a README body.  Any
+    behavior or app bundle with a body does the same thing, so the guard lives
+    here in the compose loop rather than in any one bundle.
+
+    WHY RESTORE RATHER THAN REORDER
+    -------------------------------
+    The alternative was to compose behaviors into a base first and the user
+    bundle LAST, so "later replaces earlier" favours the user -- which is what
+    foundation itself does for ``includes:`` (``registry.py``: ``result =
+    result.compose(included)`` in a loop, then ``return result.compose(bundle)``)
+    and what ``compose()``'s own docstring calls typical usage.
+
+    It is the better long-term shape and it is NOT what this fix does, because
+    moving the user bundle to last also inverts precedence for ``session``,
+    ``spawn``, ``providers``, ``tools``, ``hooks``, ``agents``, ``name``,
+    ``version``, ``description`` and ``base_path`` -- nine surfaces that are
+    not broken, across every app bundle a user has configured.  One defect in
+    one field is repaired in that field; the reorder is a separate change that
+    needs its own evidence.
+
+    WHAT HAPPENS TO THE BEHAVIOR'S OWN BODY
+    ---------------------------------------
+    It is DROPPED, and a warning names the bundle that lost it.  A behavior
+    bundle has no business supplying the session's system prompt, but dropping
+    it silently would be the same class of defect in the other direction -- an
+    author who put content in ``bundle.md`` expecting it to be read deserves to
+    be told it was not.  The fix for such a bundle is to move that prose into
+    ``README.md`` and leave ``bundle.md``'s body empty.
+
+    A root bundle with NO body of its own still inherits a composed body: only
+    a non-empty root instruction is restored, so a bodyless root behaves
+    exactly as it did before this guard existed.
+
+    Args:
+        composed: Result of ``root.compose(composed_bundle)``.  Mutated in place.
+        root_instruction: The user root bundle's instruction, captured before
+            any behavior was composed.
+        composed_bundle: The behavior/app bundle just composed in.
+        behavior_uri: Its URI, for the warning message.
+    """
+    if not root_instruction or not composed_bundle.instruction:
+        return
+    if composed.instruction == root_instruction:
+        return
+
+    logger.warning(
+        "Bundle '%s' (%s) carries a markdown body; dropping it. A composed "
+        "behavior/app bundle must not replace the root bundle's system "
+        "instruction. Move that prose into README.md and leave bundle.md's "
+        "body empty.",
+        composed_bundle.name or "<unnamed>",
+        behavior_uri,
+    )
+    composed.instruction = root_instruction
+
+
 async def load_and_prepare_bundle(
     bundle_name: str,
     discovery: AppBundleDiscovery,
@@ -51,6 +180,7 @@ async def load_and_prepare_bundle(
     source_overrides: dict[str, str] | None = None,
     progress_callback: Callable[[str, str], None] | None = None,
     bundle_source_overrides: dict[str, str] | None = None,
+    compose_defaults: list[str] | None = None,
 ) -> PreparedBundle:
     """Load bundle by name or URI and prepare it for execution.
 
@@ -83,6 +213,10 @@ async def load_and_prepare_bundle(
             Keys are matched as substrings of include URIs. If matched, the override
             URI is used instead.
             Example: {"amplifier-bundle-superpowers": "/local/path"}
+        compose_defaults: Optional behavior URIs supplying defaults BELOW the
+            selected root, before ordinary compose_behaviors. Unlike explicit
+            app bundles, these must not overwrite a root's module configuration
+            or runtime identity. Saved mount plans do not use this seam.
 
     Returns:
         PreparedBundle ready for create_session().
@@ -152,8 +286,30 @@ async def load_and_prepare_bundle(
     bundle = await load_bundle(uri, registry=discovery.registry)
     logger.debug(f"Loaded bundle: {bundle.name} v{bundle.version}")
 
+    # Defaults contribute a capability without replacing an explicit root
+    # setting (notably a paid-call denial). Foundation merges module lists by
+    # identity, so a root already carrying the capability still mounts it once.
+    # Compose into a new Bundle; never mutate the registry's cached root.
+    for default_uri in compose_defaults or []:
+        if progress_callback:
+            progress_callback("composing", _extract_behavior_name(default_uri))
+        try:
+            default_bundle = await load_bundle(default_uri, registry=discovery.registry)
+            composed = default_bundle.compose(bundle)
+            # These root metadata fields are not merged by Bundle.compose().
+            composed.includes = list(bundle.includes)
+            composed.namespace_root = bundle.namespace_root
+            bundle = composed
+        except Exception as e:
+            logger.warning(f"Failed to compose default behavior '{default_uri}': {e}")
+
     # 3. Compose additional behavior bundles (app-level policies like notifications)
     if compose_behaviors:
+        # The user's own bundle owns the system prompt -- see
+        # _preserve_root_instruction() for why this has to be re-asserted after
+        # every single compose() call.
+        root_instruction = bundle.instruction
+
         for behavior_uri in compose_behaviors:
             behavior_name = _extract_behavior_name(behavior_uri)
             logger.info(f"Composing behavior: {behavior_uri}")
@@ -163,13 +319,30 @@ async def load_and_prepare_bundle(
                 behavior_bundle = await load_bundle(
                     behavior_uri, registry=discovery.registry
                 )
-                bundle = bundle.compose(behavior_bundle)
+                composed = bundle.compose(behavior_bundle)
+                _preserve_root_instruction(
+                    composed,
+                    root_instruction=root_instruction,
+                    composed_bundle=behavior_bundle,
+                    behavior_uri=behavior_uri,
+                )
+                bundle = composed
                 logger.debug(
                     f"Composed behavior '{behavior_bundle.name}' onto '{bundle.name}'"
                 )
             except Exception as e:
                 logger.warning(f"Failed to compose behavior '{behavior_uri}': {e}")
                 # Continue without this behavior - notifications are optional
+
+    # Append only after every behavior has composed.  Appending before
+    # composition would make a bodyless root instruction truthy and change the
+    # behavior-body inheritance that _preserve_root_instruction() preserves.
+    #
+    # load_bundle() caches Bundle instances on the registry.  Work on a shallow
+    # copy so preparing through the same registry again neither mutates its
+    # cached root nor accumulates this tail.
+    bundle = copy(bundle)
+    bundle.instruction = _append_agents_instruction_tail(bundle.instruction)
 
     # 3b. Load agent metadata BEFORE prepare so the agent's declared modules
     # (tools/providers/hooks with `source:` URIs in their .md frontmatter) are
@@ -211,6 +384,7 @@ async def load_and_prepare_bundle(
         install_deps=install_deps,
         source_resolver=resolver_callback,
         progress_callback=progress_callback,
+        strict=_activation_is_strict(),
     )
     logger.info(f"Bundle '{bundle_name}' prepared successfully")
 
@@ -275,7 +449,9 @@ async def compose_and_prepare_bundles(
 
     # Prepare the composed bundle
     logger.info(f"Preparing composed bundle (install_deps={install_deps})")
-    prepared = await composed.prepare(install_deps=install_deps)
+    prepared = await composed.prepare(
+        install_deps=install_deps, strict=_activation_is_strict()
+    )
     logger.info("Composed bundle prepared successfully")
 
     return prepared
@@ -307,7 +483,9 @@ async def prepare_bundle_from_uri(
     logger.debug(f"Loaded bundle: {bundle.name} v{bundle.version}")
 
     logger.info(f"Preparing bundle (install_deps={install_deps})")
-    prepared = await bundle.prepare(install_deps=install_deps)
+    prepared = await bundle.prepare(
+        install_deps=install_deps, strict=_activation_is_strict()
+    )
     logger.info("Bundle prepared successfully")
 
     return prepared

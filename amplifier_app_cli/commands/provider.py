@@ -1,7 +1,9 @@
 """Provider management commands."""
 
+import os
+import re
 import time
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 import click
 from rich.console import Console
@@ -13,12 +15,26 @@ from ..key_manager import KeyManager
 from ..lib.merge_utils import _provider_key
 from ..lib.settings import AppSettings, Scope
 from ..paths import create_config_manager
-from ..provider_config_utils import configure_provider
+from ..provider_config_utils import (
+    _config_claimed_env_vars,
+    _normalize_id,
+    _preserve_reserved_keys,
+    _run_provider_login,
+    _secret_env_var_for,
+    _secret_field_id_for,
+    _suggest_instance_env_var,
+    configure_provider,
+)
+from ..provider_loader import _try_instantiate_provider
+from ..provider_loader import get_provider_info
 from ..provider_loader import get_provider_models
+from ..provider_loader import load_provider_class
 from ..provider_manager import ProviderManager
+from ..provider_manager import resolve_provider_entry
 from ..provider_sources import ensure_provider_installed
 from ..provider_sources import get_effective_provider_sources
 from ..provider_sources import install_known_providers
+from ..provider_sources import is_provider_module_installed
 from ..ui.item_renderer import ItemRenderer
 from ..ui.scope import (
     is_scope_change_available,
@@ -28,6 +44,7 @@ from ..ui.scope import (
 )
 from ..ui.view_policy import resolve_view, view_flags
 from ..utils.error_format import escape_markup
+from ..utils.shell_completion import complete_configured_provider_names
 
 console = Console()
 
@@ -66,23 +83,21 @@ def _find_provider_entry(
     """Find a provider entry by name/id.
 
     Matches against:
-    - 'id' field (for multi-instance providers)
-    - 'module' field stripped of 'provider-' prefix
-    - full 'module' field
+    - 'id' field (for multi-instance providers) -- unambiguous by definition
+      (ids are expected to be unique), so an id match is returned immediately.
+    - 'module' field stripped of 'provider-' prefix, or the full 'module'
+      field -- this can match 2+ instances of the same module when none of
+      them (or multiple of them) have a distinct id set. In that ambiguous
+      case, resolve deterministically to the highest-priority (lowest
+      `config.priority` value, defaulting to 100 when absent) instance
+      instead of whichever happens to be first in list order.
+
+    Delegates to the shared resolve_provider_entry() -- see
+    provider_manager.py -- which also backs
+    ProviderManager.get_provider_config() and
+    commands/routing.py::_get_provider_config().
     """
-    for p in providers:
-        # Match by id field
-        if p.get("id") == name:
-            return p
-        # Match by module name (with or without prefix)
-        module = p.get("module", "")
-        if (
-            module == name
-            or module == f"provider-{name}"
-            or _display_name(module) == name
-        ):
-            return p
-    return None
+    return resolve_provider_entry(providers, name)
 
 
 def _get_max_priority(providers: list[dict[str, Any]]) -> int:
@@ -95,6 +110,283 @@ def _get_max_priority(providers: list[dict[str, Any]]) -> int:
             if isinstance(pri, int) and pri > max_pri:
                 max_pri = pri
     return max_pri
+
+
+# ============================================================
+# Bug 1 (id uniqueness) + Bug 3 (per-instance credential binding) helpers
+# See docs/designs/provider-instance-credentials.md
+# ============================================================
+
+
+def _id_collides(scope_providers: list[dict[str, Any]], candidate_id: str) -> bool:
+    """True if `candidate_id` (NFC-normalized) matches an existing entry's
+    identity key in `scope_providers` (design §6, Bug 1)."""
+    new_key = _normalize_id(candidate_id)
+    return any(_normalize_id(_provider_key(p)) == new_key for p in scope_providers)
+
+
+def _id_collision_status(
+    settings: AppSettings, scope: Scope, candidate_id: str
+) -> tuple[bool, str | None]:
+    """Check `candidate_id` against the Bug 1 id-uniqueness rules.
+
+    Returns ``(blocked, warning)``:
+    - ``blocked=True``: candidate_id collides with an entry already in
+      `scope` itself -- hard stop, caller must reject/re-prompt.
+    - ``warning``: a one-line message when candidate_id matches an entry in
+      a *different* scope -- soft warning only, never blocks (cross-scope
+      shadowing can be intentional override behavior).
+    """
+    if _id_collides(settings.get_scope_provider_overrides(scope), candidate_id):
+        return True, None
+
+    for other_scope in ("global", "project", "local"):
+        if other_scope == scope:
+            continue
+        other_providers = settings.get_scope_provider_overrides(
+            cast(Scope, other_scope)
+        )
+        if _id_collides(other_providers, candidate_id):
+            return False, (
+                f"An instance with id '{candidate_id}' already exists in "
+                f"{other_scope} scope. This new instance will shadow it "
+                f"where both are in effect."
+            )
+    return False, None
+
+
+def _find_claimed_env_var_owner(settings: AppSettings, env_var: str) -> str:
+    """Best-effort label for the existing instance that already uses
+    `env_var`, for the collision-explanation message (design §5.2 step 4a
+    / §6 UX copy). Falls back to a generic label if no matching entry is
+    found (e.g. the claim came from a hand-edited literal value)."""
+    placeholder = f"${{{env_var}}}"
+    for p in settings.get_provider_overrides():
+        config = p.get("config", {})
+        if isinstance(config, dict) and placeholder in config.values():
+            module = p.get("module", "")
+            return p.get("id") or _display_name(module)
+    return "an existing instance"
+
+
+class CredentialDecision(NamedTuple):
+    """How a provider instance binds to its credential env var.
+
+    ``env_var_overrides``: ``{type_default_env_var: instance_env_var}`` rename
+    map threaded into ``configure_provider`` (empty ⇒ use the type default).
+
+    ``binding_modes``: ``{resolved_env_var: "shared" | "separate"}`` threaded
+    into ``configure_provider`` so a *shared* credential is never prompted
+    for or overwritten, and a *separate* one may be left unset for runtime
+    injection. Empty ⇒ today's behavior (no per-instance binding decision).
+    """
+
+    env_var_overrides: dict[str, str]
+    binding_modes: dict[str, str]
+
+
+def _count_instances_using_env_var(settings: AppSettings, env_var: str) -> int:
+    """Number of configured provider instances (across all merged scopes)
+    whose config references ``${env_var}``. ``>= 2`` means the credential is
+    genuinely shared, so editing any one of them must preserve the shared
+    binding rather than overwrite the common secret.
+    """
+    placeholder = f"${{{env_var}}}"
+    count = 0
+    for p in settings.get_provider_overrides():
+        config = p.get("config", {})
+        if isinstance(config, dict) and placeholder in config.values():
+            count += 1
+    return count
+
+
+def _prompt_separate_env_var(
+    key_manager: KeyManager,
+    module_id: str,
+    instance_id: str | None,
+    default_name: str,
+    claimed: set[str],
+) -> str:
+    """Derive, prefill, prompt for and validate a *distinct* credential env
+    var for a same-type instance that opted for a separate credential
+    (design §5.2 step 4). Returns the chosen, validated, unclaimed name.
+    Raises (EOFError, KeyboardInterrupt) on cancel, or ValueError if the id
+    can't produce a usable, non-colliding suggestion (§5.4.2).
+    """
+    suggested = _suggest_instance_env_var(module_id, instance_id or module_id, claimed)
+
+    # Exact-name prefill only (design §5.4.3) -- a single os.environ.get()
+    # lookup on the name we just derived, never a scan across the
+    # environment (the fuzzy cross-environment scan was cut in v2 review).
+    live_value = os.environ.get(suggested)
+    if live_value:
+        console.print(f"  [dim]({suggested} is already set in your environment)[/dim]")
+
+    while True:
+        try:
+            chosen_name = Prompt.ask(
+                "  Env var for this instance's key", default=suggested
+            )
+        except (EOFError, KeyboardInterrupt):
+            raise
+        if not re.match(r"^[A-Z_][A-Z0-9_]*$", chosen_name):
+            console.print(
+                "  [red]Invalid env var name -- use uppercase letters, "
+                "digits, and underscores only, starting with a letter or "
+                "underscore.[/red]"
+            )
+            continue
+        if chosen_name in claimed:
+            console.print(
+                f"  [red]{chosen_name} is already in use by another "
+                "instance. Choose a different name.[/red]"
+            )
+            continue
+        break
+
+    # Stale-credential check (design §5.4.4): warn-and-reuse when the name
+    # resolves to a keys.env-only leftover, not the live-environment
+    # prefill hit above.
+    if key_manager.has_key(chosen_name) and key_manager.has_stored_key(chosen_name):
+        console.print(
+            f"  [yellow]A stored credential already exists for "
+            f"{chosen_name} from a previous instance. It will be reused "
+            f"for this instance.[/yellow]"
+        )
+
+    return chosen_name
+
+
+def _prompt_credential_binding(
+    settings: AppSettings,
+    key_manager: KeyManager,
+    module_id: str,
+    instance_id: str | None,
+    default_name: str,
+    claimed: set[str],
+) -> CredentialDecision:
+    """Interactive fork for a same-type instance whose type-default
+    credential env var is already claimed: reuse the existing credential
+    (default) or configure a separate one.
+
+    * Reuse  -> bind to ``default_name``; never prompt for or overwrite its
+      value (``binding_modes = {default_name: "shared"}``).
+    * Separate -> derive/validate a distinct name and rename to it
+      (``env_var_overrides = {default_name: chosen}``,
+      ``binding_modes = {chosen: "separate"}``).
+
+    Raises (EOFError, KeyboardInterrupt) on cancel, or ValueError if the id
+    can't produce a usable, non-colliding suggestion for the separate path.
+    """
+    owner = _find_claimed_env_var_owner(settings, default_name)
+    console.print(
+        f"\n  [bold]Another '{module_id}' instance already uses "
+        f"{default_name} (instance '{owner}').[/bold]"
+    )
+    console.print("  How should this instance authenticate?")
+    console.print(
+        f"    [1] Reuse {default_name} -- same credential, different "
+        f"model/settings [dim](default)[/dim]"
+    )
+    console.print(
+        "    [2] Separate credential -- its own env var (different account/org/key)"
+    )
+    choice = Prompt.ask("  Choice", choices=["1", "2"], default="1")
+
+    if choice == "1":
+        # Reuse: bind to the existing credential; the secret prompt is
+        # skipped entirely and the stored value is left untouched.
+        console.print(f"  [dim]This instance will reuse {default_name}.[/dim]")
+        return CredentialDecision({}, {default_name: "shared"})
+
+    chosen_name = _prompt_separate_env_var(
+        key_manager, module_id, instance_id, default_name, claimed
+    )
+    return CredentialDecision({default_name: chosen_name}, {chosen_name: "separate"})
+
+
+def _resolve_env_var_overrides(
+    settings: AppSettings,
+    key_manager: KeyManager,
+    module_id: str,
+    instance_id: str | None,
+) -> CredentialDecision:
+    """Resolve the credential binding for a NEW provider instance (design
+    §5.2). Returns an empty decision when no collision is detected -- the
+    first instance of a type keeps today's no-extra-prompt UX. When the
+    type-default name is already claimed, forks to reuse-vs-separate via
+    ``_prompt_credential_binding`` (offer to reuse -- the default -- or
+    configure a separate credential).
+
+    May raise (EOFError, KeyboardInterrupt) on user cancel, or ValueError if
+    the instance id cannot produce a usable, non-colliding suggestion for a
+    separate credential (design §5.4.2) -- caller decides how to react
+    (re-prompt vs. exit).
+
+    Collision detection asks "does another *configured instance* already own
+    this name?", so it uses ``_config_claimed_env_vars`` (${VAR} references
+    in some scope's provider config) and NOT the write-side
+    ``_claimed_env_vars``, which also counts every name sitting in
+    ``keys.env``. A keys.env-only leftover -- e.g. the key a previously
+    removed instance left behind, since remove deliberately doesn't delete
+    it (§8 risk 6) -- is owned by nobody: the first instance of that type
+    must keep today's no-extra-prompt UX (§5.2 step 3) and land on the
+    stale-credential warn-and-reuse path (§5.4.4), not be pushed into a
+    collision rename against an instance that doesn't exist.
+    """
+    claimed = _config_claimed_env_vars(settings)
+    default_name = _secret_env_var_for(module_id)
+    if not default_name or default_name not in claimed:
+        return CredentialDecision({}, {})
+
+    return _prompt_credential_binding(
+        settings, key_manager, module_id, instance_id, default_name, claimed
+    )
+
+
+def _recover_env_var_override(
+    settings: AppSettings,
+    module_id: str,
+    instance_id: str | None,
+    existing_config: dict[str, Any] | None,
+) -> CredentialDecision:
+    """Recover an instance's existing credential binding from its stored
+    placeholder so re-configuring it doesn't reset to the type default and
+    silently re-collide with another instance (design §5.3 -- the
+    "must not miss" fix).
+
+    If the recovered env var is shared by another configured instance, mark
+    it ``"shared"`` so editing this instance never prompts for or overwrites
+    the common secret (the reuse invariant must survive edits, not just the
+    initial add).
+    """
+    if not existing_config:
+        return CredentialDecision({}, {})
+    default_name = _secret_env_var_for(module_id)
+    field_id = _secret_field_id_for(module_id)
+    if not default_name or not field_id:
+        return CredentialDecision({}, {})
+    raw_value = existing_config.get(field_id)
+    if not (
+        isinstance(raw_value, str)
+        and raw_value.startswith("${")
+        and raw_value.endswith("}")
+    ):
+        return CredentialDecision({}, {})
+
+    current_name = raw_value[2:-1]
+    if not current_name:
+        return CredentialDecision({}, {})
+
+    overrides: dict[str, str] = {}
+    if current_name != default_name:
+        overrides = {default_name: current_name}
+
+    binding_modes: dict[str, str] = {}
+    if _count_instances_using_env_var(settings, current_name) >= 2:
+        binding_modes = {current_name: "shared"}
+
+    return CredentialDecision(overrides, binding_modes)
 
 
 @click.group()
@@ -199,6 +491,7 @@ def provider_install(
             config_manager=config_manager,
             console=None if quiet else console,
             verbose=not quiet,
+            force=force,
         )
 
         if not installed and not quiet:
@@ -215,8 +508,14 @@ def provider_install(
 
 @provider.command("add")
 @click.argument("provider_type", required=False)
+@click.option(
+    "--scope",
+    default="global",
+    type=click.Choice(["global", "project", "local"]),
+    help="Settings scope to write to.",
+)
 @click.pass_context
-def provider_add(ctx: click.Context, provider_type: str | None) -> None:
+def provider_add(ctx: click.Context, provider_type: str | None, scope: str) -> None:
     """Add and configure a provider.
 
     If PROVIDER_TYPE is not specified, shows an interactive picker.
@@ -225,7 +524,10 @@ def provider_add(ctx: click.Context, provider_type: str | None) -> None:
       amplifier provider add anthropic
       amplifier provider add openai
       amplifier provider add          # interactive picker
+      amplifier provider add anthropic --scope project
     """
+    validate_scope_cli(scope)
+    target_scope = cast(Scope, scope)
     _ensure_providers_ready()
 
     settings = _get_settings()
@@ -263,10 +565,42 @@ def provider_add(ctx: click.Context, provider_type: str | None) -> None:
         suggested_id = f"{display}-{len(same_module) + 1}"
         instance_id = Prompt.ask("Enter an ID for this instance", default=suggested_id)
 
-    # Run the configuration wizard
+        # Bug 1: id-uniqueness (NFC-normalized) -- hard-block same-scope
+        # duplicates, soft-warn on cross-scope duplicates (design §6).
+        blocked, warning = _id_collision_status(settings, target_scope, instance_id)
+        if warning:
+            console.print(f"[yellow]{warning}[/yellow]")
+        if blocked:
+            console.print(
+                f"[red]An instance with id '{instance_id}' already exists "
+                f"in {target_scope} scope.[/red]"
+            )
+            ctx.exit(1)
+
+    # Bug 3: resolve this instance's credential env var BEFORE running the
+    # field wizard (design §5.2), so the secret is saved under the right
+    # name in one pass.
     key_manager = KeyManager()
     try:
-        config = configure_provider(module_id, key_manager)
+        credential = _resolve_env_var_overrides(
+            settings, key_manager, module_id, instance_id
+        )
+    except ValueError as e:
+        console.print(f"\n  [red]⚠  {escape_markup(str(e))}[/red]\n")
+        ctx.exit(1)
+    except (EOFError, KeyboardInterrupt):
+        console.print("\n[dim]Cancelled.[/dim]")
+        return
+
+    # Run the configuration wizard
+    try:
+        config = configure_provider(
+            module_id,
+            key_manager,
+            env_var_overrides=credential.env_var_overrides,
+            credential_binding_modes=credential.binding_modes,
+            settings=settings,
+        )
     except (click.Abort, click.ClickException):
         raise  # Let Click handle aborts and CLI errors cleanly
     except Exception as e:
@@ -301,31 +635,56 @@ def provider_add(ctx: click.Context, provider_type: str | None) -> None:
     if source:
         provider_entry["source"] = source
 
-    # Save to settings — use raw write to preserve priority properly
-    # We append to the existing providers list rather than using set_provider_override
-    # which would demote existing providers
-    scope_providers = settings.get_scope_provider_overrides("global")
+    # Save to settings — the entire read-check-write sequence is protected
+    # by the scope's advisory lock (design §5.5) so a concurrent writer
+    # can't sneak in a colliding id between the check and the write.
+    with settings._scope_lock(target_scope):
+        scope_settings = settings._read_scope(target_scope)
+        scope_providers = (scope_settings.get("config") or {}).get("providers", [])
+        if not isinstance(scope_providers, list):
+            scope_providers = []
 
-    # For multi-instance, just append. For single instance, replace matching module.
-    if instance_id:
-        scope_providers.append(provider_entry)
-    else:
-        # Replace any existing entry with same module
-        scope_providers = [p for p in scope_providers if p.get("module") != module_id]
-        scope_providers.append(provider_entry)
+        if instance_id and _id_collides(scope_providers, instance_id):
+            console.print(
+                f"[red]An instance with id '{instance_id}' already exists "
+                f"in {target_scope} scope (added concurrently). Please "
+                f"retry with a different id.[/red]"
+            )
+            ctx.exit(1)
 
-    # Write back
-    scope_settings = settings._read_scope("global")
-    if "config" not in scope_settings:
-        scope_settings["config"] = {}
-    scope_settings["config"]["providers"] = scope_providers
-    settings._write_scope("global", scope_settings)
+        # For multi-instance, just append. For single instance, replace matching module.
+        if instance_id:
+            scope_providers.append(provider_entry)
+        else:
+            # An entry with this module may already be present here (e.g. a
+            # concurrent write landed between our pre-lock read and this
+            # one). Round-trip its reserved, user-owned keys (e.g.
+            # extra_request_params) before it's dropped -- see
+            # _preserve_reserved_keys()'s docstring.
+            old_entry = next(
+                (p for p in scope_providers if p.get("module") == module_id), None
+            )
+            if old_entry is not None:
+                provider_entry["config"] = _preserve_reserved_keys(
+                    old_entry.get("config"), provider_entry["config"]
+                )
+            # Replace any existing entry with same module
+            scope_providers = [
+                p for p in scope_providers if p.get("module") != module_id
+            ]
+            scope_providers.append(provider_entry)
+
+        scope_settings.setdefault("config", {})["providers"] = scope_providers
+        settings._write_scope(target_scope, scope_settings)
 
     # Show confirmation
     model = config.get("default_model", "")
     model_display = f" ({model})" if model else ""
     name_display = instance_id or display
-    console.print(f"\n[green]✓ Provider added: {name_display}{model_display}[/green]")
+    console.print(
+        f"\n[green]✓ Provider added: {name_display}{model_display} "
+        f"(saved to {target_scope} settings)[/green]"
+    )
 
 
 # ============================================================
@@ -473,7 +832,7 @@ def provider_list(scope: str | None, compact: bool, detailed: bool, fmt: str) ->
 
 
 @provider.command("remove")
-@click.argument("name")
+@click.argument("name", shell_complete=complete_configured_provider_names)
 def provider_remove(name: str) -> None:
     """Remove a configured provider.
 
@@ -537,7 +896,7 @@ def provider_remove(name: str) -> None:
 
 
 @provider.command("edit")
-@click.argument("name")
+@click.argument("name", shell_complete=complete_configured_provider_names)
 @click.option(
     "--scope",
     default="global",
@@ -573,15 +932,36 @@ def provider_edit(name: str, scope: str) -> None:
     existing_config = entry.get("config", {})
     display = entry.get("id") or _display_name(module_id)
 
+    # Bug 3 (design §5.3, "must not miss"): recover the instance's existing
+    # credential env var from its stored placeholder so re-configuring it
+    # doesn't reset to the type default and silently re-collide.
+    credential = _recover_env_var_override(
+        settings,
+        module_id,
+        entry.get("id"),
+        existing_config if isinstance(existing_config, dict) else None,
+    )
+
     # Run configure_provider with existing config as defaults
     key_manager = KeyManager()
     new_config = configure_provider(
-        module_id, key_manager, existing_config=existing_config
+        module_id,
+        key_manager,
+        existing_config=existing_config,
+        env_var_overrides=credential.env_var_overrides,
+        credential_binding_modes=credential.binding_modes,
+        settings=settings,
     )
 
     if new_config is None:
         console.print("[red]Configuration cancelled.[/red]")
         return
+
+    # Round-trip reserved, user-owned keys (e.g. extra_request_params) that
+    # the wizard never collects -- see _preserve_reserved_keys()'s docstring.
+    new_config = _preserve_reserved_keys(
+        existing_config if isinstance(existing_config, dict) else None, new_config
+    )
 
     # Preserve priority from existing config
     priority = (
@@ -599,13 +979,32 @@ def provider_edit(name: str, scope: str) -> None:
     if entry.get("source"):
         updated_entry["source"] = entry["source"]
 
-    # Update in settings — replace the matching entry in the target scope
+    # Update in settings — replace the matching entry in the target scope.
+    #
+    # We must replace the SAME entry that was resolved (by priority) above
+    # for reading, not independently re-match `name` against each candidate
+    # in isolation. Re-matching `_find_provider_entry([p], name)` per
+    # iteration discards the priority tie-break: with 2+ id-less/module-
+    # matching instances, whichever happens to be first in scope_providers
+    # would "match" regardless of which entry was actually read into the
+    # wizard, silently overwriting the wrong instance (see PR history in
+    # resolve_provider_entry()'s docstring for the read-side version of this
+    # anti-pattern).
+    #
+    # Fix: resolve the target entry ONCE against the full scope_providers
+    # list (same priority-based algorithm used for the read above, applied
+    # to this specific scope), then replace by object identity. entry
+    # objects returned by resolve_provider_entry()/_find_provider_entry()
+    # are references into the list passed in — never copies — so identity
+    # comparison against scope_providers is reliable.
     target_scope = cast(Scope, scope)
     scope_providers = settings.get_scope_provider_overrides(target_scope)
+    target_entry = _find_provider_entry(scope_providers, name)
+
     new_list = []
     replaced = False
     for p in scope_providers:
-        if not replaced and _find_provider_entry([p], name) is not None:
+        if not replaced and target_entry is not None and p is target_entry:
             new_list.append(updated_entry)
             replaced = True
         else:
@@ -631,11 +1030,12 @@ def provider_edit(name: str, scope: str) -> None:
 
 
 @provider.command("test")
-@click.argument("name", required=False)
+@click.argument("name", required=False, shell_complete=complete_configured_provider_names)
 def provider_test(name: str | None) -> None:
-    """Test provider connectivity.
+    """Check provider catalog accessibility (not inference).
 
     Tests one or all configured providers by calling list_models().
+    A successful empty catalog is valid. No inference or model entitlement is tested.
 
     Examples:
       amplifier provider test              # test all
@@ -674,7 +1074,7 @@ def provider_test(name: str | None) -> None:
 
         start = time.time()
         try:
-            models = get_provider_models(module_id, collected_config=config)
+            models = get_provider_models(module_id, collected_config=config, require_catalog=True)
             elapsed = time.time() - start
             latency = f"{elapsed:.1f}s"
             model_count = len(models)
@@ -682,7 +1082,7 @@ def provider_test(name: str | None) -> None:
                 display,
                 "[green]✓[/green]",
                 latency,
-                f"{model_count} model(s) available",
+                f"Catalog accessible: {model_count} model(s) listed; inference not tested",
             )
         except Exception as e:
             elapsed = time.time() - start
@@ -706,7 +1106,9 @@ def provider_test(name: str | None) -> None:
 
 
 @provider.command("models")
-@click.argument("provider_id", required=False)
+@click.argument(
+    "provider_id", required=False, shell_complete=complete_configured_provider_names
+)
 @click.pass_context
 def provider_models(ctx: click.Context, provider_id: str | None) -> None:
     """List available models for a provider.
@@ -735,18 +1137,32 @@ def provider_models(ctx: click.Context, provider_id: str | None) -> None:
             ctx.exit(1)
         provider_id = current.module_id
 
-    # Normalize provider ID (handle both "anthropic" and "provider-anthropic")
-    module_id = _normalize_module_id(provider_id)
-    display = _display_name(module_id)
-
-    # Get stored provider config (for credentials/endpoints)
-    manager = ProviderManager(config_manager)
-    stored_config = manager.get_provider_config(module_id)
+    # Resolve configured instance ids before normalizing module aliases.  An
+    # instance id such as "astra-fixture" is not itself a module, and turning
+    # it into "provider-astra-fixture" would lose the entry's module and
+    # per-instance endpoint/credentials.  _find_provider_entry delegates to
+    # the shared resolver, which checks exact ids first and applies the normal
+    # priority rule only for module aliases.
+    entry = _find_provider_entry(_get_settings().get_provider_overrides(), provider_id)
+    if entry is not None:
+        module_id = _normalize_module_id(entry["module"])
+        stored_config = entry.get("config", {})
+        display = (
+            provider_id
+            if entry.get("id") == provider_id
+            else _display_name(module_id)
+        )
+    else:
+        # Preserve the original fallback for an unconfigured module alias.
+        module_id = _normalize_module_id(provider_id)
+        display = _display_name(module_id)
+        manager = ProviderManager(config_manager)
+        stored_config = manager.get_provider_config(module_id)
 
     # Fetch models
     try:
         model_list = get_provider_models(
-            module_id, config_manager, collected_config=stored_config
+            module_id, config_manager, collected_config=stored_config, require_catalog=True
         )
     except Exception as e:
         console.print(
@@ -765,8 +1181,8 @@ def provider_models(ctx: click.Context, provider_id: str | None) -> None:
 
     # Handle empty list
     if not model_list:
-        console.print(f"[yellow]No models available for provider '{display}'.[/]")
-        console.print("This provider may require manual model specification.")
+        console.print(f"[yellow]The model catalog for '{display}' returned no models.[/]")
+        console.print("Provider defaults may filter this list. You can still specify an exact model manually.")
         return
 
     # Build and display table
@@ -776,7 +1192,6 @@ def provider_models(ctx: click.Context, provider_id: str | None) -> None:
     table.add_column("Context", justify="right")
     table.add_column("Max Output", justify="right")
     table.add_column("Capabilities")
-
     for model in model_list:
         table.add_row(
             model.id,
@@ -787,6 +1202,137 @@ def provider_models(ctx: click.Context, provider_id: str | None) -> None:
         )
 
     console.print(table)
+
+    from ..provider_diagnostics import format_model_pricing
+
+    console.print("\nPrice estimates (provider catalog; not request charges):")
+    for model in model_list:
+        console.print(f"  {model.id}: {format_model_pricing(model)}", markup=False)
+
+
+# ============================================================
+# provider login
+# ============================================================
+
+
+@provider.command("login")
+@click.argument("provider_id")
+@click.pass_context
+def provider_login(ctx: click.Context, provider_id: str) -> None:
+    """Log in to an OAuth-capable provider.
+
+    Runs the same browser-login flow the configuration wizard offers for
+    a provider that supports it (declares an "auth:*" capability in its
+    get_info()). Useful to (re)authenticate later, or if login was
+    skipped/declined during `provider add` or `provider edit`.
+
+    Examples:
+      amplifier provider login openai-chatgpt
+    """
+    # Resolve an exact saved instance before treating the argument as a module
+    # name. Login can replace credentials, so a module-only match must never
+    # choose among several accounts by priority or list order.
+    settings = _get_settings()
+    providers = settings.get_provider_overrides()
+    matches = [
+        entry
+        for entry in providers
+        if entry.get("id")
+        and _normalize_id(entry["id"]) == _normalize_id(provider_id)
+    ]
+    if not matches:
+        requested_module = _normalize_module_id(provider_id)
+        matches = [
+            entry for entry in providers
+            if _normalize_module_id(entry.get("module", "")) == requested_module
+        ]
+    if len(matches) > 1:
+        raise click.ClickException(
+            "More than one configured provider matches this module. "
+            "Choose an exact instance ID from `amplifier provider list`."
+        )
+    entry = matches[0] if matches else None
+    module_id = _normalize_module_id(entry["module"] if entry else provider_id)
+    display = entry.get("id") if entry else None
+    display = display or _display_name(module_id)
+
+    if not is_provider_module_installed(module_id):
+        console.print(f"[red]Provider '{display}' is not installed.[/red]")
+        console.print(
+            f"\nInstall it first with: [cyan]amplifier provider install {display}[/cyan]"
+        )
+        ctx.exit(1)
+
+    info = get_provider_info(module_id)
+    if info is None:
+        console.print(f"[red]Error: Could not load provider '{display}'.[/red]")
+        ctx.exit(1)
+
+    capabilities = info.get("capabilities") or []
+    if not any(str(c).startswith("auth:") for c in capabilities):
+        console.print(
+            f"[yellow]'{display}' uses API-key configuration -- see "
+            f"`amplifier provider edit {display}`.[/yellow]"
+        )
+        return
+
+    provider_class = load_provider_class(module_id)
+    if provider_class is None:
+        console.print(f"[red]Error: Could not load provider '{display}'.[/red]")
+        ctx.exit(1)
+
+    # Instantiate with the saved config for this instance when one
+    # exists, so login uses the same connection values the wizard/runtime
+    # would -- empty dict (not an error) when the provider has never been
+    # configured yet.
+    stored_config = entry.get("config", {}) if entry else {}
+
+    provider_instance = _try_instantiate_provider(provider_class, stored_config)
+    if provider_instance is None:
+        console.print(f"[red]Error: Could not instantiate provider '{display}'.[/red]")
+        ctx.exit(1)
+
+    if not (
+        hasattr(provider_instance, "auth_status")
+        and hasattr(provider_instance, "login")
+    ):
+        console.print(
+            f"[yellow]'{display}' uses API-key configuration -- see "
+            f"`amplifier provider edit {display}`.[/yellow]"
+        )
+        return
+
+    try:
+        status = provider_instance.auth_status()
+    except Exception as e:
+        console.print(
+            f"[red]Could not check login status: {escape_markup(str(e))}[/red]"
+        )
+        ctx.exit(1)
+
+    console.print(f"Current status: [bold]{escape_markup(str(status))}[/bold]")
+    if status == "authenticated":
+        console.print(f"[green]✓ Already logged in to {display}[/green]")
+        return
+
+    success = _run_provider_login(provider_instance)
+
+    try:
+        final_status = provider_instance.auth_status()
+    except Exception:
+        final_status = "unauthenticated" if not success else status
+
+    if success:
+        console.print(
+            f"[green]✓ Logged in to {display} "
+            f"({escape_markup(str(final_status))})[/green]"
+        )
+    else:
+        console.print(
+            f"[red]✗ Login failed for {display} "
+            f"({escape_markup(str(final_status))})[/red]"
+        )
+        ctx.exit(1)
 
 
 # ============================================================
@@ -876,7 +1422,7 @@ def provider_manage_loop(settings: AppSettings, scope: Scope = "global") -> Scop
         if choice == "d":
             return current_scope
         elif choice == "a":
-            _manage_add_provider(settings)
+            _manage_add_provider(settings, scope=current_scope)
         elif choice.startswith("e"):
             _manage_edit_provider(settings, choice, providers, scope=current_scope)
         elif choice.startswith("r"):
@@ -911,7 +1457,7 @@ def _parse_number_from_choice(choice: str, prefix: str, count: int) -> int | Non
         return None
 
 
-def _manage_add_provider(settings: AppSettings) -> None:
+def _manage_add_provider(settings: AppSettings, scope: Scope = "global") -> None:
     """Add a provider from the manage loop."""
     try:
         _ensure_providers_ready()
@@ -949,18 +1495,54 @@ def _manage_add_provider(settings: AppSettings) -> None:
         console.print(
             f"\n  [yellow]A {display} provider is already configured.[/yellow]"
         )
-        try:
-            suggested_id = f"{display}-{len(same_module) + 1}"
-            instance_id = Prompt.ask(
-                "  Enter an ID for this instance", default=suggested_id
-            )
-        except (EOFError, KeyboardInterrupt):
-            return
+        while True:
+            try:
+                suggested_id = f"{display}-{len(same_module) + 1}"
+                candidate_id = Prompt.ask(
+                    "  Enter an ID for this instance", default=suggested_id
+                )
+            except (EOFError, KeyboardInterrupt):
+                return
 
-    # Run configuration wizard
+            # Bug 1: id-uniqueness (NFC-normalized) -- hard-block same-scope
+            # duplicates and re-prompt; soft-warn on cross-scope duplicates
+            # (design §6).
+            blocked, warning = _id_collision_status(settings, scope, candidate_id)
+            if warning:
+                console.print(f"  [yellow]{warning}[/yellow]")
+            if blocked:
+                console.print(
+                    f"  [red]An instance with id '{candidate_id}' already "
+                    f"exists in {scope} scope.[/red]"
+                )
+                continue
+            instance_id = candidate_id
+            break
+
+    # Bug 3: resolve this instance's credential env var BEFORE running the
+    # field wizard (design §5.2), so the secret is saved under the right
+    # name in one pass.
     key_manager = KeyManager()
     try:
-        config = configure_provider(module_id, key_manager)
+        credential = _resolve_env_var_overrides(
+            settings, key_manager, module_id, instance_id
+        )
+    except ValueError as e:
+        console.print(f"\n  [red]⚠  {escape_markup(str(e))}[/red]\n")
+        return
+    except (EOFError, KeyboardInterrupt):
+        console.print("\n  [dim]Cancelled.[/dim]")
+        return
+
+    # Run configuration wizard
+    try:
+        config = configure_provider(
+            module_id,
+            key_manager,
+            env_var_overrides=credential.env_var_overrides,
+            credential_binding_modes=credential.binding_modes,
+            settings=settings,
+        )
     except (click.Abort, KeyboardInterrupt, EOFError):
         console.print("\n  [dim]Cancelled.[/dim]")
         return
@@ -996,25 +1578,53 @@ def _manage_add_provider(settings: AppSettings) -> None:
     if source:
         provider_entry["source"] = source
 
-    # Save to settings
-    scope_providers = settings.get_scope_provider_overrides("global")
-    if instance_id:
-        scope_providers.append(provider_entry)
-    else:
-        scope_providers = [p for p in scope_providers if p.get("module") != module_id]
-        scope_providers.append(provider_entry)
+    # Save to settings — the entire read-check-write sequence is protected
+    # by the scope's advisory lock (design §5.5) so a concurrent writer
+    # can't sneak in a colliding id between the check and the write.
+    with settings._scope_lock(scope):
+        scope_settings = settings._read_scope(scope)
+        scope_providers = (scope_settings.get("config") or {}).get("providers", [])
+        if not isinstance(scope_providers, list):
+            scope_providers = []
 
-    scope_settings = settings._read_scope("global")
-    if "config" not in scope_settings:
-        scope_settings["config"] = {}
-    scope_settings["config"]["providers"] = scope_providers
-    settings._write_scope("global", scope_settings)
+        if instance_id and _id_collides(scope_providers, instance_id):
+            console.print(
+                f"  [red]An instance with id '{instance_id}' already "
+                f"exists in {scope} scope (added concurrently). Please "
+                f"retry with a different id.[/red]"
+            )
+            return
+
+        if instance_id:
+            scope_providers.append(provider_entry)
+        else:
+            # An entry with this module may already be present here (e.g. a
+            # concurrent write landed between our pre-lock read and this
+            # one). Round-trip its reserved, user-owned keys (e.g.
+            # extra_request_params) before it's dropped -- see
+            # _preserve_reserved_keys()'s docstring.
+            old_entry = next(
+                (p for p in scope_providers if p.get("module") == module_id), None
+            )
+            if old_entry is not None:
+                provider_entry["config"] = _preserve_reserved_keys(
+                    old_entry.get("config"), provider_entry["config"]
+                )
+            scope_providers = [
+                p for p in scope_providers if p.get("module") != module_id
+            ]
+            scope_providers.append(provider_entry)
+
+        scope_settings.setdefault("config", {})["providers"] = scope_providers
+        settings._write_scope(scope, scope_settings)
 
     model = config.get("default_model", "")
     model_display = f" ({model})" if model else ""
     name_display = instance_id or display
-    console.print(f"\n  [green]✓ Provider added: {name_display}{model_display}[/green]")
-    console.print("  [dim]Credentials saved to global settings.[/dim]")
+    console.print(
+        f"\n  [green]✓ Provider added: {name_display}{model_display} "
+        f"(saved to {scope} settings)[/green]"
+    )
 
 
 def _manage_edit_provider(
@@ -1036,10 +1646,25 @@ def _manage_edit_provider(
     existing_config = entry.get("config", {})
     display = entry.get("id") or _display_name(module_id)
 
+    # Bug 3 (design §5.3, "must not miss"): recover the instance's existing
+    # credential env var from its stored placeholder so re-configuring it
+    # doesn't reset to the type default and silently re-collide.
+    credential = _recover_env_var_override(
+        settings,
+        module_id,
+        entry.get("id"),
+        existing_config if isinstance(existing_config, dict) else None,
+    )
+
     key_manager = KeyManager()
     try:
         new_config = configure_provider(
-            module_id, key_manager, existing_config=existing_config
+            module_id,
+            key_manager,
+            existing_config=existing_config,
+            env_var_overrides=credential.env_var_overrides,
+            credential_binding_modes=credential.binding_modes,
+            settings=settings,
         )
     except (click.Abort, KeyboardInterrupt, EOFError):
         console.print("\n  [dim]Cancelled.[/dim]")
@@ -1053,6 +1678,12 @@ def _manage_edit_provider(
     if new_config is None:
         console.print("  [red]Configuration cancelled.[/red]")
         return
+
+    # Round-trip reserved, user-owned keys (e.g. extra_request_params) that
+    # the wizard never collects -- see _preserve_reserved_keys()'s docstring.
+    new_config = _preserve_reserved_keys(
+        existing_config if isinstance(existing_config, dict) else None, new_config
+    )
 
     priority = (
         existing_config.get("priority", 1) if isinstance(existing_config, dict) else 1
@@ -1068,12 +1699,32 @@ def _manage_edit_provider(
     if entry.get("source"):
         updated_entry["source"] = entry["source"]
 
+    # Update in settings — replace the matching entry in the target scope.
+    #
+    # Same anti-pattern (and same fix) as provider_edit(): the write-back
+    # must target the SAME entry that was resolved for reading, not
+    # independently re-match `name` against each per-scope candidate in
+    # isolation. Here `entry` was selected via list index into the merged,
+    # cross-scope `providers` view (settings.get_provider_overrides()) --
+    # which can itself have already collapsed 2+ id-less same-module
+    # instances into a single deep-merged row (see
+    # AppSettings._merge_provider_lists()). Re-matching `name` per
+    # candidate against the RAW per-scope list
+    # (`_find_provider_entry([p], name)`) discards any tie-break and hits
+    # whichever raw entry happens to be first in list order, regardless of
+    # which instance's values were actually shown to the user.
+    #
+    # Fix: resolve the target entry ONCE against the full scope_providers
+    # list (the same priority-based algorithm used elsewhere), then
+    # replace by object identity.
     name = entry.get("id") or _display_name(module_id)
     scope_providers = settings.get_scope_provider_overrides(scope)
+    target_entry = _find_provider_entry(scope_providers, name)
+
     new_list = []
     replaced = False
     for p in scope_providers:
-        if not replaced and _find_provider_entry([p], name) is not None:
+        if not replaced and target_entry is not None and p is target_entry:
             new_list.append(updated_entry)
             replaced = True
         else:
@@ -1192,7 +1843,7 @@ def _manage_reorder_providers(
 def _manage_test_providers(
     settings: AppSettings, providers: list[dict[str, Any]]
 ) -> None:
-    """Test provider connections from the manage loop."""
+    """Check catalog accessibility from the manage loop; never run inference."""
     if not providers:
         console.print("  [yellow]No providers to test.[/yellow]")
         return
@@ -1203,7 +1854,7 @@ def _manage_test_providers(
     table.add_column("Latency", justify="right")
     table.add_column("Details")
 
-    with console.status("[dim]Testing provider connections...[/dim]", spinner="dots"):
+    with console.status("[dim]Checking provider catalogs...[/dim]", spinner="dots"):
         for p in providers:
             module_id = p.get("module", "unknown")
             display = p.get("id") or _display_name(module_id)
@@ -1211,7 +1862,7 @@ def _manage_test_providers(
 
             start = time.time()
             try:
-                models = get_provider_models(module_id, collected_config=config)
+                models = get_provider_models(module_id, collected_config=config, require_catalog=True)
                 elapsed = time.time() - start
                 latency = f"{elapsed:.1f}s"
                 model_count = len(models)
@@ -1219,7 +1870,7 @@ def _manage_test_providers(
                     display,
                     "[green]✓[/green]",
                     latency,
-                    f"{model_count} model(s) available",
+                    f"Catalog accessible: {model_count} model(s) listed; inference not tested",
                 )
             except Exception as e:
                 elapsed = time.time() - start

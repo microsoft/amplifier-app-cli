@@ -17,6 +17,7 @@ from rich.text import Text
 
 from ..console import console
 from ..lib.bundle_loader import AppBundleDiscovery
+from ..lib.bundle_loader.discovery import DEFAULT_BUNDLE
 from ..lib.settings import AppSettings
 from ..paths import ScopeNotAvailableError
 from ..paths import ScopeType
@@ -29,6 +30,10 @@ from ..utils.display import create_sha_text
 from ..utils.display import create_status_symbol
 from ..utils.display import print_legend
 from ..utils.error_format import escape_markup
+from ..utils.shell_completion import (
+    complete_bundle_names,
+    complete_removable_bundle_names,
+)
 
 if TYPE_CHECKING:
     from amplifier_foundation import BundleStatus
@@ -80,7 +85,7 @@ def bundle_list(show_all: bool, compact: bool, detailed: bool, fmt: str):
     """List available bundles.
 
     By default, shows bundles intended for user selection:
-    - Well-known bundles (foundation, recipes, etc.)
+    - Visible built-in bundles (anchors and anchors-amp-dev)
     - User-added bundles (via bundle add)
     - Local bundles (in .amplifier/bundles/)
 
@@ -445,7 +450,7 @@ def _extract_bundle_name_from_uri(uri: str) -> str:
 
 
 @bundle.command(name="show")
-@click.argument("name")
+@click.argument("name", shell_complete=complete_bundle_names)
 @view_flags
 def bundle_show(name: str, compact: bool, detailed: bool, fmt: str):
     """Show details of a specific bundle.
@@ -665,7 +670,7 @@ def _render_bundle_show_text(
 
 
 @bundle.command(name="use")
-@click.argument("name")
+@click.argument("name", shell_complete=complete_bundle_names)
 @click.option(
     "--local", "scope_flag", flag_value="local", help="Set locally (just you)"
 )
@@ -719,7 +724,7 @@ def bundle_use(name: str, scope_flag: str | None):
         console.print("  File: ~/.amplifier/settings.yaml")
 
     console.print(
-        "\n[dim]Tip: Use 'amplifier bundle clear' to revert to default (foundation bundle)[/dim]"
+        f"\n[dim]Tip: Use 'amplifier bundle clear' to revert to default ({DEFAULT_BUNDLE} bundle)[/dim]"
     )
 
 
@@ -733,7 +738,7 @@ def bundle_use(name: str, scope_flag: str | None):
 )
 @click.option("--all", "clear_all", is_flag=True, help="Clear settings from all scopes")
 def bundle_clear(scope_flag: str | None, clear_all: bool):
-    """Clear bundle settings (reverts to default foundation bundle).
+    """Clear bundle settings (reverts to default anchors-amp-dev bundle).
 
     Without scope flags, auto-detects and clears from wherever settings are found.
     Use --all to clear from all scopes.
@@ -759,14 +764,14 @@ def bundle_clear(scope_flag: str | None, clear_all: bool):
         else:
             console.print("[yellow]No bundle settings found to clear[/yellow]")
 
-        console.print("[green]Now using default: foundation bundle[/green]")
+        console.print(f"[green]Now using default: {DEFAULT_BUNDLE} bundle[/green]")
         return
 
     if scope_flag is None:
         detected_scope = _find_bundle_scope(app_settings)
         if detected_scope is None:
             console.print("[yellow]No bundle settings found in any scope[/yellow]")
-            console.print("[dim]Already using default: foundation bundle[/dim]")
+            console.print(f"[dim]Already using default: {DEFAULT_BUNDLE} bundle[/dim]")
             return
         scope = detected_scope
         console.print(f"[dim]Auto-detected settings in {scope} scope[/dim]")
@@ -801,7 +806,7 @@ def bundle_clear(scope_flag: str | None, clear_all: bool):
         )
         console.print("[dim]Use --all to clear from all scopes[/dim]")
     else:
-        console.print("[green]Now using default: foundation bundle[/green]")
+        console.print(f"[green]Now using default: {DEFAULT_BUNDLE} bundle[/green]")
 
 
 @bundle.command(name="current")
@@ -824,11 +829,11 @@ def bundle_current():
             console.print(f"[bold]Location:[/bold] {_format_location(uri)}")
 
         console.print(
-            "\n[dim]Use 'amplifier bundle clear' to revert to default (foundation bundle)[/dim]"
+            f"\n[dim]Use 'amplifier bundle clear' to revert to default ({DEFAULT_BUNDLE} bundle)[/dim]"
         )
     else:
         console.print("[bold]Mode:[/bold] Bundle (default)")
-        console.print("[bold]Active bundle:[/bold] foundation (default)")
+        console.print(f"[bold]Active bundle:[/bold] {DEFAULT_BUNDLE} (default)")
         console.print(
             "\n[dim]Use 'amplifier bundle use <name>' to switch to a different bundle[/dim]"
         )
@@ -888,33 +893,30 @@ def _get_bundle_source_scope(app_settings: AppSettings) -> str:
     help="Add as app bundle (automatically composed with all sessions)",
 )
 def bundle_add(uri: str, name_override: str | None, app: bool):
-    """Add a bundle to the registry for discovery.
+    """Add a behavior or root bundle.
 
     URI is the location of the bundle (git+https://, file://, etc.).
     The bundle name is automatically extracted from the bundle's metadata.
     Use --name to specify a custom alias instead.
 
-    Use --app to add as an "app bundle" that is automatically composed onto
-    every session, regardless of which primary bundle is used. This is useful
-    for team-wide behaviors, support bundles, or personal preferences.
+    Use --app for a behavior that is automatically composed onto every session,
+    regardless of the selected root bundle. Omit --app to register a selectable
+    root, then activate it with `amplifier bundle use <name>`.
 
     Examples:
 
         \b
-        # Auto-derives name from bundle metadata
-        amplifier bundle add git+https://github.com/microsoft/amplifier-bundle-recipes@main
+        # Add a behavior to the existing host
+        amplifier bundle add git+https://github.com/org/my-bundle@main#subdirectory=behaviors/my-capability.yaml --app
 
         \b
-        # Use custom alias
-        amplifier bundle add git+https://github.com/microsoft/amplifier-bundle-recipes@main --name my-recipes
+        # Register a user-owned complete root under an alias
+        amplifier bundle add git+https://github.com/org/my-host@main#subdirectory=bundle.md --name my-host
+        amplifier bundle use my-host
 
-        \b
-        # Local bundle
-        amplifier bundle add file:///path/to/bundle
-
-        \b
-        # Add as app bundle (always active)
-        amplifier bundle add git+https://github.com/org/team-bundle@main --app
+    Anchors and anchors-amp-dev are built in; anchors-amp-dev is the default root.
+    Neither needs to be added. Run `amplifier bundle use anchors` to select Anchors.
+    When authoring a new root, use Anchors as its canonical base.
     """
     from amplifier_foundation import load_bundle
 
@@ -952,8 +954,6 @@ def bundle_add(uri: str, name_override: str | None, app: bool):
     # Use override name if provided, otherwise use name from metadata
     name = name_override or bundle_name
 
-    # All bundles are now stored in settings.yaml under bundle.added
-    # App bundles additionally go in bundle.app for composition policy
     app_settings = AppSettings()
 
     if app:
@@ -967,9 +967,8 @@ def bundle_add(uri: str, name_override: str | None, app: bool):
             console.print(f"  URI: {uri}")
             return
 
-        # Add to bundle.app (composition policy) AND bundle.added (for updates)
+        # App bundles are composition sources, not selectable registrations.
         app_settings.add_app_bundle(uri)
-        app_settings.add_bundle(name, uri)
         console.print(f"[green]✓ Added app bundle '{name}'[/green]")
         console.print(f"  URI: {uri}")
         if bundle_version:
@@ -981,6 +980,30 @@ def bundle_add(uri: str, name_override: str | None, app: bool):
     else:
         # Add to bundle.added in settings.yaml
         existing = app_settings.get_added_bundles()
+        existing_alias = next(
+            (
+                existing_name
+                for existing_name, existing_uri in existing.items()
+                if existing_name != name and existing_uri == uri
+            ),
+            None,
+        )
+        if existing_alias:
+            # Refusal, not a no-op: the requested alias was NOT created, so the
+            # end state does not match what was asked for. Exit non-zero -- a
+            # caller scripting `bundle add` must be able to tell "registered"
+            # from "refused", and a silent exit 0 here reads as success.
+            console.print(
+                f"[red]Error:[/red] Bundle URI already registered as '{existing_alias}'"
+            )
+            console.print(f"  URI: {uri}")
+            console.print(
+                f"\n[dim]Use '{existing_alias}' to refer to it, or run "
+                f"'amplifier bundle remove {existing_alias}' first to re-add "
+                "it under a different name.[/dim]"
+            )
+            sys.exit(1)
+
         if name in existing:
             console.print(
                 f"[yellow]Warning:[/yellow] Bundle '{name}' already registered"
@@ -1002,7 +1025,7 @@ def bundle_add(uri: str, name_override: str | None, app: bool):
 
 
 @bundle.command(name="remove")
-@click.argument("name")
+@click.argument("name", shell_complete=complete_removable_bundle_names)
 @click.option(
     "--app",
     is_flag=True,
@@ -1043,8 +1066,6 @@ def bundle_remove(name: str, app: bool):
         # Check if name is a URI directly in the list
         if name in app_bundles:
             app_settings.remove_app_bundle(name)
-            # Also remove from bundle.added (keeps settings in sync)
-            app_settings.remove_added_bundle(name)
             console.print("[green]✓ Removed app bundle[/green]")
             console.print(f"  URI: {name}")
             return
@@ -1058,8 +1079,6 @@ def bundle_remove(name: str, app: bool):
 
         if matching_uri:
             app_settings.remove_app_bundle(matching_uri)
-            # Also remove from bundle.added (keeps settings in sync)
-            app_settings.remove_added_bundle(name)
             console.print(f"[green]✓ Removed app bundle '{name}'[/green]")
             console.print(f"  URI: {matching_uri}")
         else:
@@ -1141,7 +1160,7 @@ def bundle_remove(name: str, app: bool):
 
 
 @bundle.command(name="update")
-@click.argument("name", required=False)
+@click.argument("name", required=False, shell_complete=complete_bundle_names)
 @click.option("--all", "update_all", is_flag=True, help="Update all discovered bundles")
 @click.option(
     "--check", "check_only", is_flag=True, help="Only check for updates, don't apply"
@@ -1188,6 +1207,84 @@ def bundle_update(
         )
 
 
+async def _augment_with_transitive(
+    status: "BundleStatus",
+    bundle_name: str,
+    bundle_obj,
+    registry,
+) -> dict[str, str]:
+    """Fold ``includes:``-only git sources into *status*, in place.
+
+    ``check_bundle_status()`` deliberately does not collect included bundles
+    (foundation ``updates/__init__.py:138-140``): it assumes every include is
+    also registered as a first-class bundle and gets checked independently.
+    For a bundle that only ever arrives through someone else's ``includes:``
+    that assumption does not hold, and the source drops out of every check --
+    while foundation's loader never refreshes a cached ``@<branch>`` source on
+    its own (``sources/git.py:697-709``). Result: a permanently stale cache
+    under a green "All sources are up to date."
+
+    Returns:
+        source_uri -> including bundle name, for annotating the display.
+        Empty when nothing transitive was found.
+    """
+    from amplifier_foundation.paths.resolution import get_amplifier_home
+
+    from ..utils.include_graph import strip_uri_fragment
+    from ..utils.include_graph import transitive_statuses_for
+
+    seed_uri = getattr(bundle_obj, "_source_uri", None) or registry.find(bundle_name)
+    if not seed_uri:
+        return {}
+
+    known = {strip_uri_fragment(s.source_uri) for s in status.sources}
+    known.add(strip_uri_fragment(seed_uri))
+
+    try:
+        entries = await transitive_statuses_for(
+            {bundle_name: seed_uri},
+            registry=registry,
+            cache_dir=get_amplifier_home() / "cache",
+            known_uris=known,
+        )
+    except Exception:
+        return {}  # A failed walk must not take the whole check down with it
+
+    annotations: dict[str, str] = {}
+    for entry in entries.values():
+        status.sources.append(entry.status)
+        annotations[entry.status.source_uri] = entry.parent
+    return annotations
+
+
+async def _refresh_transitive(
+    annotations: dict[str, str], status: "BundleStatus"
+) -> list[str]:
+    """Re-clone every transitive source that actually has an update.
+
+    ``update_bundle()`` re-derives its own work list from the bundle object,
+    so it never sees the rows appended by ``_augment_with_transitive``.
+    Refresh them with the same ``GitSourceHandler.update()`` a direct refresh
+    bottoms out in. A pinned ref never lands here: ``get_status()`` already
+    reports ``has_update=False`` for it.
+    """
+    from amplifier_foundation.paths.resolution import get_amplifier_home
+
+    from ..utils.include_graph import refresh_transitive_source
+
+    if not annotations:
+        return []
+
+    cache_dir = get_amplifier_home() / "cache"
+    refreshed: list[str] = []
+    for source in status.sources:
+        if source.source_uri not in annotations or source.has_update is not True:
+            continue
+        await refresh_transitive_source(source.source_uri, cache_dir=cache_dir)
+        refreshed.append(source.source_uri)
+    return refreshed
+
+
 async def _bundle_update_async(
     name: str | None, check_only: bool, auto_confirm: bool, specific_source: str | None
 ) -> None:
@@ -1232,9 +1329,12 @@ async def _bundle_update_async(
     # Check status
     console.print("\n[dim]Checking for updates...[/dim]")
     status: BundleStatus = await check_bundle_status(bundle_obj)
+    transitive = await _augment_with_transitive(
+        status, bundle_name, bundle_obj, registry
+    )
 
     # Display status table
-    _display_bundle_status(status)
+    _display_bundle_status(status, transitive)
 
     # Summary
     console.print(f"\n{status.summary}")
@@ -1272,6 +1372,9 @@ async def _bundle_update_async(
             console.print(f"[green]✓ Updated:[/green] {specific_source}")
         else:
             await update_bundle(bundle_obj)
+            refreshed = await _refresh_transitive(transitive, status)
+            for uri in refreshed:
+                console.print(f"[green]✓ Updated (transitive):[/green] {uri}")
             console.print(
                 f"[green]✓ Updated {len(status.updateable_sources)} source(s)[/green]"
             )
@@ -1304,6 +1407,7 @@ async def _bundle_update_all_async(check_only: bool, auto_confirm: bool) -> None
     results: dict[str, BundleStatus] = {}
     errors: dict[str, str] = {}
     bundles_with_updates: list[str] = []
+    transitive_by_bundle: dict[str, dict[str, str]] = {}
 
     # Check each bundle
     for bundle_name in bundle_names:
@@ -1315,6 +1419,9 @@ async def _bundle_update_all_async(check_only: bool, auto_confirm: bool) -> None
             bundle_obj = loaded
 
             status: BundleStatus = await check_bundle_status(bundle_obj)
+            transitive_by_bundle[bundle_name] = await _augment_with_transitive(
+                status, bundle_name, bundle_obj, registry
+            )
             results[bundle_name] = status
 
             if status.has_updates:
@@ -1426,6 +1533,9 @@ async def _bundle_update_all_async(check_only: bool, auto_confirm: bool) -> None
             bundle_obj = loaded
 
             await update_bundle(bundle_obj)
+            await _refresh_transitive(
+                transitive_by_bundle.get(bundle_name, {}), results[bundle_name]
+            )
             updated_count += 1
             console.print(f"[green]✓[/green] {bundle_name}")
         except Exception as exc:
@@ -1444,8 +1554,16 @@ async def _bundle_update_all_async(check_only: bool, auto_confirm: bool) -> None
             console.print(f"  [green]✓[/green] {name}")
 
 
-def _display_bundle_status(status: BundleStatus) -> None:
-    """Display bundle status in a formatted table."""
+def _display_bundle_status(
+    status: BundleStatus, transitive: dict[str, str] | None = None
+) -> None:
+    """Display bundle status in a formatted table.
+
+    *transitive* maps a source URI to the bundle whose ``includes:`` reaches
+    it. Those rows are annotated rather than shown bare: a source with no
+    registry entry of its own, printed unlabelled, reads as something the
+    user added and forgot.
+    """
     if not status.sources:
         console.print("[dim]No sources to check.[/dim]")
         return
@@ -1461,9 +1579,14 @@ def _display_bundle_status(status: BundleStatus) -> None:
 
     for source in status.sources:
         # Truncate long URIs
+        included_by = (transitive or {}).get(source.source_uri)
         uri = source.source_uri
         if len(uri) > 57:
             uri = uri[:54] + "..."
+        # The attribution goes in Details, not in front of the URI: this
+        # column is already narrow enough that Rich ellipsizes it, and a
+        # prefix here just pushes the URI onto a second line where it is
+        # harder to read, not easier.
 
         # Status indicator
         if source.has_update:
@@ -1475,6 +1598,8 @@ def _display_bundle_status(status: BundleStatus) -> None:
 
         # Details
         details_parts = []
+        if included_by:
+            details_parts.append(f"via {included_by}")
         if source.cached_commit and source.remote_commit:
             local_short = source.cached_commit[:7]
             remote_short = source.remote_commit[:7]
@@ -1485,7 +1610,9 @@ def _display_bundle_status(status: BundleStatus) -> None:
         elif source.error:
             details_parts.append(f"error: {source.error[:30]}")
 
-        details = " ".join(details_parts) if details_parts else source.summary[:40]
+        if not details_parts:
+            details_parts.append(source.summary[:40])
+        details = " ".join(details_parts)
 
         table.add_row(uri, status_text, details)
 

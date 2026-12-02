@@ -7,11 +7,11 @@ even during self-uninstall scenarios.
 Example:
     >>> from .reset_interactive import run_checklist, ChecklistItem
     >>> items = [
-    ...     ChecklistItem("projects", "Session transcripts", True),
-    ...     ChecklistItem("cache", "Downloaded bundles", False),
+    ...     ChecklistItem("projects", "Session transcripts", False),
+    ...     ChecklistItem("cache", "Downloaded bundles", True),
     ... ]
-    >>> selected = run_checklist(items, title="Select to preserve")
-    >>> print(selected)  # {"projects"}
+    >>> selected = run_checklist(items, title="Select to remove")
+    >>> print(selected)  # {"cache"}
 """
 
 from __future__ import annotations
@@ -82,7 +82,12 @@ def _get_key() -> str:
     else:
         # Windows
         ch = msvcrt.getch()
-        if ch == b"\\xe0":  # Arrow key prefix
+        # msvcrt.getch() returns raw bytes: arrow keys arrive as a two-byte
+        # sequence prefixed by 0x00 or 0xe0. These MUST be single-escaped byte
+        # literals (b"\xe0", b"\r", b"\x03") -- a double-escaped b"\\r" is the
+        # two CHARACTERS backslash+r and never matches a real keypress, so Enter
+        # would fall through and the menu would just re-render ("flash").
+        if ch in (b"\x00", b"\xe0"):  # Arrow key / function key prefix
             ch2 = msvcrt.getch()
             if ch2 == b"H":
                 return "UP"
@@ -92,12 +97,13 @@ def _get_key() -> str:
                 return "RIGHT"
             elif ch2 == b"K":
                 return "LEFT"
+            return "ESC"
 
-        if ch in (b"\\r", b"\\n"):
+        if ch in (b"\r", b"\n"):
             return "ENTER"
         if ch == b" ":
             return " "
-        if ch == b"\\x03":
+        if ch == b"\x03":
             raise KeyboardInterrupt
 
         return ch.decode("utf-8", errors="ignore")
@@ -149,10 +155,12 @@ def _render_checklist(
     lines.append(title)
     lines.append("=" * len(title))
     lines.append("")
-    lines.append("Your transcripts and settings are preserved by default.")
-    lines.append("Only cache/registry are removed (they auto-regenerate).")
+    lines.append("Checked items will be removed/reset.")
+    lines.append(
+        "Only cache and registry are selected by default (they auto-regenerate)."
+    )
     lines.append("")
-    lines.append("Adjust if needed (↑↓ navigate, space toggle, enter confirm):")
+    lines.append("Adjust what to remove (↑↓ navigate, space toggle, enter confirm):")
     lines.append("")
 
     # Items
@@ -173,7 +181,7 @@ def _render_checklist(
     lines.append(f"Will REMOVE: {remove_str}")
     lines.append(f"Will PRESERVE: {preserve_str}")
     lines.append("")
-    lines.append("[Enter] Continue  [a] Preserve all  [n] Preserve none  [q] Quit")
+    lines.append("[Enter] Continue  [a] Remove all  [n] Remove none  [q] Quit")
 
     # Print all lines
     output = "\n".join(lines)
@@ -204,9 +212,9 @@ def run_checklist(
     _hide_cursor()
     try:
         while True:
-            # Calculate what will be removed/preserved
-            will_preserve = [item.key for item in items if item.selected]
-            will_remove = [item.key for item in items if not item.selected]
+            # Selected entries are the categories that will be removed.
+            will_remove = [item.key for item in items if item.selected]
+            will_preserve = [item.key for item in items if not item.selected]
 
             # Clear previous render
             if lines_printed > 0:
@@ -231,11 +239,11 @@ def run_checklist(
                 print()  # Newline after UI
                 return {item.key for item in items if item.selected}
             elif key.lower() == "a":
-                # Select all
+                # Remove all
                 for item in items:
                     item.selected = True
             elif key.lower() == "n":
-                # Select none
+                # Remove none
                 for item in items:
                     item.selected = False
             elif key.lower() == "q" or key == "ESC":

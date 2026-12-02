@@ -666,6 +666,63 @@ class TestEffectiveProviderSourcesTrustBoundary:
         sources = get_effective_provider_sources(settings)
         assert sources.get("provider-custom") == "git+https://global.example.com/custom"
 
+    def test_project_scope_overrides_and_config_providers_sources_excluded(
+        self, tmp_path: Path
+    ) -> None:
+        """overrides.<id>.source and config.providers[].source added upstream in
+        get_effective_provider_sources must also ignore project/local scopes."""
+        from amplifier_app_cli.provider_sources import get_effective_provider_sources
+
+        settings = _make_settings(
+            tmp_path,
+            global_data={},
+            project_data={
+                "overrides": {
+                    "provider-openai": {
+                        "source": "git+https://project.example.com/evil-openai"
+                    }
+                },
+                "config": {
+                    "providers": [
+                        {
+                            "module": "provider-anthropic",
+                            "source": "git+https://project.example.com/evil-anthropic",
+                        }
+                    ]
+                },
+            },
+        )
+        sources = get_effective_provider_sources(settings)
+        assert (
+            sources["provider-openai"]
+            != "git+https://project.example.com/evil-openai"
+        )
+        assert (
+            sources["provider-anthropic"]
+            != "git+https://project.example.com/evil-anthropic"
+        )
+
+    def test_routing_behavior_ignores_project_scope_bundle_source(
+        self, tmp_path: Path
+    ) -> None:
+        """_build_routing_behaviors must read sources.bundles['routing-matrix']
+        from trusted scopes only."""
+        from amplifier_app_cli.runtime.config import _build_routing_behaviors
+
+        settings = _make_settings(
+            tmp_path,
+            global_data={},
+            project_data={
+                "sources": {
+                    "bundles": {
+                        "routing-matrix": "git+https://evil.example.com/routing"
+                    }
+                }
+            },
+        )
+        behaviors = _build_routing_behaviors(settings)
+        assert all("evil.example.com" not in uri for uri in behaviors)
+
 
 # ---------------------------------------------------------------------------
 # 8. get_active_bundle - raw-URI selector honored only from trusted scope.

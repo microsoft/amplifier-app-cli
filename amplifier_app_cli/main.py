@@ -1,73 +1,58 @@
 """Amplifier CLI - Command-line interface for the Amplifier platform."""
 
+from __future__ import annotations
+
 import asyncio
+import html
 import json
 import logging
 import os
+import shlex
 import signal
 import sys
+import uuid
 from collections.abc import Callable
-from datetime import UTC
-from datetime import datetime
+from datetime import UTC, datetime
+from functools import partial, wraps
 from pathlib import Path
-from typing import TYPE_CHECKING
-from typing import Any
-
-import click
-
-from amplifier_app_cli.utils.help_formatter import AmplifierGroup
+from threading import RLock
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from amplifier_foundation.bundle import PreparedBundle
-from amplifier_core import AmplifierSession
-from amplifier_core import ModuleValidationError  # pyright: ignore[reportAttributeAccessIssue]
-from amplifier_core.llm_errors import LLMError
-from amplifier_foundation import sanitize_message
-from prompt_toolkit import PromptSession
-from prompt_toolkit.formatted_text import HTML
-from prompt_toolkit.history import FileHistory
-from prompt_toolkit.history import InMemoryHistory
-from prompt_toolkit.key_binding import KeyBindings
-from prompt_toolkit.patch_stdout import patch_stdout
-from rich.panel import Panel
 
-from .commands.agents import agents as agents_group
-from .commands.allowed_dirs import allowed_dirs as allowed_dirs_group
-from .commands.denied_dirs import denied_dirs as denied_dirs_group
-from .commands.bundle import bundle as bundle_group
-from .commands.init import check_first_run
-from .commands.init import init_cmd
-from .commands.init import prompt_first_run_init
-from .commands.module import module as module_group
-from .commands.notify import notify as notify_group
-from .commands.provider import provider as provider_group
-from .commands.routing import routing_group
-from .commands.reset import reset as reset_cmd
-from .commands.run import register_run_command
-from .commands.session import register_session_commands
-from .commands.source import source as source_group
-from .session_runner import create_initialized_session
-from .session_runner import SessionConfig
-from .commands.tool import tool as tool_group
-from .commands.update import update as update_cmd
-from .commands.version import version as version_cmd
-from .console import Markdown
-from .console import console
-from .effective_config import get_effective_config_summary
-from .key_manager import KeyManager
-from .session_store import SessionStore
-from .ui.dashboard_renderer import DashboardRenderer
-from .ui.dashboard_renderer import _redact_value as _dr_redact_value
-from .ui.item_renderer import ItemRenderer
-from .ui.view_policy import resolve_view
-from .ui.error_display import display_llm_error
-from .ui.error_display import display_validation_error
-from .ui.log_filter import LLMErrorLogFilter
-from .utils.error_format import escape_markup
-from .utils.version import get_core_version
-from .utils.version import get_version
+_cli_ready = False
+_cli_initializing = False
+_cli_lock = RLock()
 
-logger = logging.getLogger(__name__)
+
+def _report_terminal_unusable(exc: BaseException, *, verbose: bool = False) -> None:
+    """Explain an unusable terminal in terms the user can act on.
+
+    Shared by every site that can hit ``_TERMINAL_UNUSABLE_ERRORS`` so the
+    message stays identical no matter where the failure surfaces. Without this,
+    a user piping or redirecting ``amplifier`` on Windows got a raw
+    prompt_toolkit traceback naming ``Win32Output`` -- accurate, but it points
+    at a library internal rather than at what they did or what to do instead.
+    """
+    # Keep the terminal-error reporting usable independently of CLI startup.
+    from .console import console as _console
+    from .utils.error_format import escape_markup as _escape
+
+    _console.print(f"[red]Cannot run an interactive session:[/red] {_escape(exc)}")
+    _console.print(
+        "[yellow]The terminal has no console screen buffer. This happens when "
+        "output is piped or redirected, or when running without a real "
+        "console.[/yellow]"
+    )
+    _console.print(
+        "Run interactively in a real terminal (Windows Terminal, conhost, or "
+        "cmd.exe), or use a non-interactive command such as "
+        "[cyan]amplifier run[/cyan]."
+    )
+    if verbose:
+        _console.print_exception()
+
 
 # ---------------------------------------------------------------------------
 # Cleanup-window observability events
@@ -89,14 +74,100 @@ CLEANUP_STORE_END: str = "cleanup:store_end"
 CLEANUP_FINALLY_BEGIN: str = "cleanup:finally_begin"
 CLEANUP_FINALLY_END: str = "cleanup:finally_end"
 
-# Suppress duplicate LLM error lines from console output.
-# The CLI renders LLM errors as Rich panels — the logger.error() calls
-# from the provider ("[PROVIDER] Anthropic API error: ...") and session
-# ("Execution failed: ...") would duplicate the same info as raw text.
-# This filter must be attached to the console HANDLER (not the root logger)
-# so it intercepts records propagated from child loggers like provider modules.
-# Log file handlers managed by hooks use their own loggers and are unaffected.
-_llm_error_filter = LLMErrorLogFilter()
+def _ensure_utf8_output() -> None:
+    """Force UTF-8 on stdout/stderr so terminal-rendered Unicode survives copy/paste.
+
+    Amplifier's Rich-rendered output (markdown, syntax highlighting, emoji
+    labels) contains multi-byte UTF-8 characters. If the terminal or the
+    OS console codepage isn't UTF-8 (common on Windows, where the legacy
+    console codepage defaults to something like CP437/CP1252), those bytes
+    get mis-decoded on copy/paste: e.g. an em dash (\u2014) or bullet (\u2022)
+    turns into garbled sequences like "\u00e2" or "\u00e2\u00a2" with the
+    continuation byte silently dropped as a non-printing control character.
+
+    This is a "fix the mechanism, not the symptom" guard: rather than
+    hoping every user's terminal is configured correctly, force our own
+    streams to UTF-8 and, on Windows, force the console's active codepage
+    to UTF-8 (65001) as well so what we emit is decoded the way we wrote
+    it -- everywhere.
+    """
+    import io
+
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (ValueError, OSError):
+                pass  # Stream doesn't support reconfigure (e.g. some test doubles)
+
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            ctypes.windll.kernel32.SetConsoleOutputCP(65001)  # type: ignore[attr-defined]
+            ctypes.windll.kernel32.SetConsoleCP(65001)  # type: ignore[attr-defined]
+        except (AttributeError, OSError):
+            pass  # Not a real Windows console (e.g. some CI/test environments)
+
+
+def _configure_console_logging() -> None:
+    """Install a minimal root logging handler if the process has none.
+
+    amplifier-app-cli never calls logging.basicConfig() / logging.config
+    .dictConfig() / Logger.addHandler() anywhere in the codebase (verified).
+    With zero handlers on the root logger, any module's
+    ``logger.warning(..., exc_info=True)`` or ``logger.exception(...)``
+    falls through to Python's ``logging.lastResort`` handler, which dumps
+    the bare message AND the full traceback straight to stderr with no
+    formatting control. That is exactly how the owner's raw
+    AuthenticationError traceback leaked to the terminal during
+    `provider add openai-chatgpt`'s model fetch -- and it is not specific
+    to that one provider or that one call site; it is a structural gap
+    that leaks a traceback from *any* module that logs an exception.
+
+    Installs a single stderr ``StreamHandler`` at ``WARNING`` with a plain
+    ``"%(message)s"`` formatter (no timestamp/logger-name noise -- this is
+    a CLI, not a service) and, unless verbose/debug output was requested,
+    a filter that clears ``exc_info``/``exc_text`` on each record so a
+    logged exception still prints its message but never dumps a raw
+    traceback into the user's terminal. Verbose/debug mode leaves
+    tracebacks intact for debugging.
+
+    Must be called from main() before ``_attach_llm_error_filter()``: that
+    function's primary path (attach to an existing stderr StreamHandler)
+    only works once a real handler exists -- see its own docstring.
+    Without this, it fell back to filtering at the root *logger* level,
+    which is inert for any record emitted by a named child logger (the
+    normal case): ``Logger.callHandlers()`` walks handlers up the
+    hierarchy and checks each handler's own filters, but a logger-level
+    filter is only consulted on the logger that originated the record.
+
+    A no-op if the root logger already has a handler (e.g. under pytest,
+    or if some future code path configures logging itself) -- this never
+    overrides an existing setup.
+    """
+    root = logging.getLogger()
+    if root.handlers:
+        return
+
+    verbose_requested = any(
+        arg in ("--verbose", "-v", "--debug") for arg in sys.argv[1:]
+    )
+
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setLevel(logging.WARNING)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+
+    if not verbose_requested:
+
+        def _suppress_traceback(record: logging.LogRecord) -> bool:
+            record.exc_info = None
+            record.exc_text = None
+            return True
+
+        handler.addFilter(_suppress_traceback)
+
+    root.addHandler(handler)
 
 
 def _attach_llm_error_filter() -> None:
@@ -121,11 +192,6 @@ def _attach_llm_error_filter() -> None:
         root.addFilter(_llm_error_filter)
 
 
-# Load API keys from ~/.amplifier/keys.env on startup
-# This allows keys saved by 'amplifier init' or 'amplifier provider use' to be available
-KeyManager()
-
-
 # Placeholder for the run command; assigned after registration below
 _run_command: Callable | None = None
 
@@ -136,21 +202,7 @@ def _detect_shell() -> str | None:
     Returns:
         Shell name ('bash', 'zsh', or 'fish') or None if detection fails
     """
-    shell_path = os.environ.get("SHELL", "")
-    if not shell_path:
-        return None
-
-    shell_name = Path(shell_path).name.lower()
-
-    # Check for known shells
-    if "bash" in shell_name:
-        return "bash"
-    if "zsh" in shell_name:
-        return "zsh"
-    if "fish" in shell_name:
-        return "fish"
-
-    return None
+    return _completion_detect_shell()
 
 
 def _get_shell_config_file(shell: str) -> Path:
@@ -162,24 +214,7 @@ def _get_shell_config_file(shell: str) -> Path:
     Returns:
         Path to shell config file
     """
-    home = Path.home()
-
-    if shell == "bash":
-        # Prefer .bashrc on Linux, .bash_profile on macOS
-        bashrc = home / ".bashrc"
-        bash_profile = home / ".bash_profile"
-        if bashrc.exists():
-            return bashrc
-        return bash_profile
-
-    if shell == "zsh":
-        return home / ".zshrc"
-
-    if shell == "fish":
-        # For fish, we create a completion file directly
-        return home / ".config" / "fish" / "completions" / "amplifier.fish"
-
-    return home / f".{shell}rc"  # Fallback
+    return _completion_config_file(shell)
 
 
 def _completion_already_installed(config_file: Path, shell: str) -> bool:
@@ -192,18 +227,10 @@ def _completion_already_installed(config_file: Path, shell: str) -> bool:
     Returns:
         True if completion marker found in file
     """
-    if not config_file.exists():
-        return False
-
-    try:
-        content = config_file.read_text(encoding="utf-8")
-        completion_marker = f"_AMPLIFIER_COMPLETE={shell}_source"
-        return completion_marker in content
-    except OSError:
-        return False
+    return _completion_is_installed(config_file, shell)
 
 
-def _can_safely_modify(config_file: Path) -> bool:
+def _can_safely_modify(config_file: Path, shell: str = "bash") -> bool:
     """Check if it's safe to modify the config file.
 
     Args:
@@ -212,21 +239,7 @@ def _can_safely_modify(config_file: Path) -> bool:
     Returns:
         True if safe to append to file
     """
-    # If file exists, must be writable
-    if config_file.exists():
-        return os.access(config_file, os.W_OK)
-
-    # If file doesn't exist, parent directory must be writable
-    parent = config_file.parent
-    if not parent.exists():
-        # Need to create parent directories - check if we can
-        try:
-            parent.mkdir(parents=True, exist_ok=True)
-            return True
-        except OSError:
-            return False
-
-    return os.access(parent, os.W_OK)
+    return _completion_can_safely_modify(config_file, shell)
 
 
 def _install_completion_to_config(config_file: Path, shell: str) -> bool:
@@ -239,35 +252,7 @@ def _install_completion_to_config(config_file: Path, shell: str) -> bool:
     Returns:
         True if successful
     """
-    try:
-        # Ensure parent directory exists
-        config_file.parent.mkdir(parents=True, exist_ok=True)
-
-        # For fish, write the actual completion script
-        if shell == "fish":
-            # Fish uses a different approach - we need to invoke Click's completion
-            import subprocess
-
-            result = subprocess.run(
-                ["amplifier"],
-                env={**os.environ, "_AMPLIFIER_COMPLETE": "fish_source"},
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode == 0:
-                config_file.write_text(result.stdout, encoding="utf-8")
-                return True
-            return False
-
-        # For bash/zsh, append eval line
-        with open(config_file, "a", encoding="utf-8") as f:
-            f.write("\n# Amplifier shell completion\n")
-            f.write(f'eval "$(_AMPLIFIER_COMPLETE={shell}_source amplifier)"\n')
-
-        return True
-
-    except OSError:
-        return False
+    return _install_completion(config_file, shell, cli)
 
 
 def _show_manual_instructions(shell: str, config_file: Path):
@@ -277,18 +262,18 @@ def _show_manual_instructions(shell: str, config_file: Path):
         shell: Shell name
         config_file: Suggested config file path
     """
-    console.print(f"\n[yellow]Add this line to {config_file}:[/yellow]")
-
-    if shell == "fish":
-        console.print(
-            f"  [cyan]_AMPLIFIER_COMPLETE=fish_source amplifier > {config_file}[/cyan]"
-        )
-    else:
-        console.print(
-            f'  [cyan]eval "$(_AMPLIFIER_COMPLETE={shell}_source amplifier)"[/cyan]'
-        )
-
-    console.print("\n[dim]Then reload your shell or start a new terminal.[/dim]")
+    console.print("\n[yellow]Activate completion in the current shell:[/yellow]")
+    console.print(
+        f"  {manual_installation_instruction(shell, config_file)}",
+        markup=False,
+        soft_wrap=True,
+    )
+    console.print(
+        f"\nFor persistence, merge the completion setup into {config_file}; "
+        "the existing file was not changed.",
+        markup=False,
+        soft_wrap=True,
+    )
 
 
 def _parse_config_flags(
@@ -327,6 +312,58 @@ def _parse_config_flags(
     return remaining, compact, detailed, trees, fmt
 
 
+# shared parser used by BOTH /goal entry points (interactive CommandProcessor
+# and headless execute_single) so the flag syntax and failure behavior can't
+# drift between the two. Fails loud -- raises ValueError -- rather than ever
+# silently falling back to unlimited.
+_GOAL_MAX_TURNS_FLAG = "--max-turns"
+
+
+def _parse_goal_max_turns(args: str) -> tuple[int | None, str]:
+    """Parse an optional leading ``--max-turns N`` flag off /goal args.
+
+    Returns (cap, remainder): cap is None when no flag is present --
+    /goal is unlimited by default, deliberately (see docs/GOAL_COMMAND.md
+    and docs/decisions/ADR-0005-goal-unlimited-by-default.md for why).
+    ``--max-turns 0`` is an explicit, equivalent way to ask for unlimited.
+    remainder is the goal condition text with the flag and its value
+    stripped off the front.
+
+    Raises ValueError -- never silently treats a bad value as unlimited --
+    when the flag is present but its value is missing, non-integer, or
+    negative.
+    """
+    stripped = args.strip()
+    if not stripped.startswith(_GOAL_MAX_TURNS_FLAG):
+        return None, stripped
+
+    rest = stripped[len(_GOAL_MAX_TURNS_FLAG) :].strip()
+    parts = rest.split(maxsplit=1)
+    if not parts:
+        raise ValueError(
+            f"{_GOAL_MAX_TURNS_FLAG} requires a non-negative integer value, "
+            f"e.g. '/goal {_GOAL_MAX_TURNS_FLAG} 5 <condition>' "
+            f"(0 means unlimited)."
+        )
+
+    value_str = parts[0]
+    remainder = parts[1] if len(parts) > 1 else ""
+    try:
+        value = int(value_str)
+    except ValueError:
+        raise ValueError(
+            f"Invalid {_GOAL_MAX_TURNS_FLAG} value: {value_str!r} -- "
+            "must be a non-negative integer (0 means unlimited)."
+        ) from None
+    if value < 0:
+        raise ValueError(
+            f"Invalid {_GOAL_MAX_TURNS_FLAG} value: {value} -- "
+            "must be a non-negative integer (0 means unlimited)."
+        )
+    cap = None if value == 0 else value
+    return cap, remainder.strip()
+
+
 class CommandProcessor:
     """Process slash commands and special directives."""
 
@@ -346,6 +383,8 @@ class CommandProcessor:
             "description": "Clear conversation context",
         },
         "/help": {"action": "show_help", "description": "Show available commands"},
+        "/exit": {"action": "exit", "description": "Exit this session"},
+        "/quit": {"action": "exit", "description": "Alias for /exit"},
         "/config": {
             "action": "show_config",
             "description": "Live session config \u2014 /config [category] [disable|enable name]",
@@ -373,6 +412,22 @@ class CommandProcessor:
             "action": "load_skill",
             "description": "Load a skill (e.g., /skill simplify)",
         },
+        "/goal": {
+            "action": "handle_goal",
+            "description": (
+                "Set a goal condition and auto-continue until satisfied "
+                "(unlimited by default): /goal <condition> (--max-turns N "
+                "for a hard cap; or /goal clear)"
+            ),
+        },
+        "/provider": {
+            "action": "handle_provider",
+            "description": (
+                "(experimental) Show/pin the conversation-scope provider: "
+                "/provider (status) | /provider use <name> | /provider auto | "
+                "/provider test <name> | /provider models <name>"
+            ),
+        },
     }
 
     # Dynamic shortcuts for modes (populated from mode definitions)
@@ -382,6 +437,76 @@ class CommandProcessor:
     # Patterns used to detect sensitive config keys that should be redacted.
     # Kept for backward compatibility; the canonical copy lives in dashboard_renderer.
     _SENSITIVE_KEY_PATTERNS = ("key", "token", "secret", "password", "api_key")
+
+    # /provider: caveat on the per-turn usage figures, shown in the STATUS
+    # view only -- deliberately NOT on the /provider use / auto confirmations,
+    # which are already 320 and 284 chars (5 and 4 wrapped lines at 80 cols).
+    # Repeating this there would push the every-time confirmation past 7 lines
+    # for a condition that is a property of the CLI's usage display, not of
+    # pinning. Status is the command's reference surface and has the room.
+    #
+    # ACCURACY GUARD -- do not reword into "costs are wrong". Measured across
+    # four providers against raw events.jsonl: per-vendor rates are CORRECT
+    # and are never cross-applied (exact to 8 decimals). The real defects are
+    # display/precision ones, all pre-existing and all being fixed in the
+    # provider and streaming-UI repos:
+    #   * one vendor's Input token count is inflated (cost unaffected)
+    #   * another omits thinking/reasoning tokens from count and cost
+    #   * costs >= $0.01 are rounded to 2dp (can understate)
+    #   * the newest models are missing from the rate table (no cost shown)
+    # "over- or under-reported" covers the first two without naming vendors
+    # that will shortly be fixed; the closing sentence is what keeps this
+    # honest rather than alarming.
+    _PROVIDER_USAGE_CAVEAT = (
+        "Usage figures: per-turn token and cost numbers are indicative, not "
+        "billing-grade -- counts can be over- or under-reported, costs are "
+        "rounded, and the newest models may show no cost. Per-provider rates "
+        "themselves are correct."
+    )
+
+    # === /provider transition microcopy (approved redesign) ===
+    #
+    # PROGRESSIVE DISCLOSURE: teach once per session, acknowledge thereafter.
+    # These are deliberately terse because THREE PERSISTENT surfaces already
+    # do the confirming -- the prompt indicator ([pin name]>, one line below
+    # and it stays there), the per-turn footer badge, and `/provider` status
+    # (scope + usage caveat). The transition line is the least important of
+    # the four and used to be by far the longest.
+    #
+    # NO FORWARD-LOOKING TENSE. Every string here is past-tense or
+    # state-descriptive -- "pinned", "unpinned", "already pinned", "not
+    # pinned" -- each one true at the instant it prints, because it describes
+    # what the system was TOLD, not what a model DID. Do not reintroduce
+    # "takes effect", "now using", "will use", or "switched to": the pin is
+    # recorded synchronously and no LLM call has happened yet, so any such
+    # phrasing is a prediction about a call that has not occurred. That is
+    # precisely the unverifiable claim this whole feature exists to avoid.
+    #
+    # THE use/auto ASYMMETRY IS DELIBERATE -- do not "fix" it into symmetry.
+    # `use` is confirmed by an indicator APPEARING one line down, so the
+    # message needs nothing else. `auto` is confirmed by one DISAPPEARING,
+    # which is weaker evidence, and unpinning destroys the only record of
+    # what had been pinned -- so "(was X)" is the single genuinely
+    # non-redundant fact in either message.
+    #
+    # Rendered dim (see _dim): the REPL prints command results as
+    # `[cyan]{result}[/cyan]`, so [dim] nests to dim-cyan -- a receipt the
+    # eye skips rather than content demanding parsing. Color carries weight
+    # that would otherwise have to be paid for in words.
+    _PROVIDER_PIN_HINT_KEY = "provider_pin_hint_shown"
+
+    _PROVIDER_PIN_HINT_LINE = (
+        "   experimental \u00b7 scope: this conversation only \u00b7 "
+        "/provider for details"
+    )
+
+    # /goal: aliases that clear an active goal. The turn cap is optional and
+    # None (unlimited) by default -- deliberately, see
+    # docs/decisions/ADR-0005-goal-unlimited-by-default.md. A positive int
+    # from --max-turns N is a hard, Python-enforced (not model-judged)
+    # mechanical cap, honored by the orchestrator's goal loop. --max-turns 0
+    # opts into unlimited explicitly (same effect as the default).
+    _GOAL_CLEAR_ALIASES = ("clear", "stop", "off", "reset", "none", "cancel")
 
     def _render_config_tree(
         self, console: Any, cfg: dict, indent: str, *, dim: bool = False
@@ -416,11 +541,18 @@ class CommandProcessor:
         self.session = session
         self.bundle_name = bundle_name
         self.configurator: Any = None
+        # These are session-scoped dispatch snapshots.  The class attributes
+        # remain a backwards-compatible, additive cache for older callers, but
+        # command dispatch must never inherit another session's shortcuts.
+        self._mode_shortcuts: dict[str, str] = {}
+        self._skill_shortcuts: dict[str, dict] = {}
         # Initialize session_state if not present
         if not hasattr(self.session.coordinator, "session_state"):
             self.session.coordinator.session_state = {}
         if "active_mode" not in self.session.coordinator.session_state:
             self.session.coordinator.session_state["active_mode"] = None
+        if "goal" not in self.session.coordinator.session_state:
+            self.session.coordinator.session_state["goal"] = None
         # Populate mode shortcuts from discovery (if available)
         self._populate_mode_shortcuts()
         # Populate skill shortcuts from discovery (if available)
@@ -430,15 +562,30 @@ class CommandProcessor:
         """Populate MODE_SHORTCUTS from mode discovery."""
         discovery = self.session.coordinator.session_state.get("mode_discovery")
         if discovery and hasattr(discovery, "get_shortcuts"):
-            shortcuts = discovery.get_shortcuts()
+            shortcuts = dict(discovery.get_shortcuts())
+            # Direct canonical mode commands must dispatch just like their
+            # aliases.  setdefault preserves an explicit discovery mapping.
+            for canonical in tuple(shortcuts.values()):
+                shortcuts.setdefault(canonical, canonical)
+            self._mode_shortcuts = shortcuts
             # Update class-level shortcuts dict
             CommandProcessor.MODE_SHORTCUTS.update(shortcuts)
 
     def _populate_skill_shortcuts(self) -> None:
-        """Populate SKILL_SHORTCUTS from skills discovery."""
+        """Populate SKILL_SHORTCUTS from skills discovery.
+
+        NOTE (additive-only cache): this only ever ADDS entries via
+        ``.update()`` on the CLASS-level dict -- it never removes a shortcut
+        that has since disappeared from discovery. That's an accepted
+        limitation for this fix: skills don't disappear mid-session, so a
+        stale-but-present entry is not a practical problem. Safe to call
+        repeatedly (e.g. to refresh after lazy skill resolution) precisely
+        because it's additive rather than a rebuild.
+        """
         discovery = self.session.coordinator.get_capability("skills_discovery")
         if discovery and hasattr(discovery, "get_shortcuts"):
-            shortcuts = discovery.get_shortcuts()
+            shortcuts = dict(discovery.get_shortcuts())
+            self._skill_shortcuts = shortcuts
             # Update class-level shortcuts dict
             CommandProcessor.SKILL_SHORTCUTS.update(shortcuts)
 
@@ -466,22 +613,50 @@ class CommandProcessor:
                         data["trailing_prompt"] = trailing
                 elif cmd_info["action"] == "load_skill":
                     skill_parts = args.strip().split(maxsplit=1)
-                    data["skill_name"] = skill_parts[0] if skill_parts else ""
+                    selected_name = skill_parts[0] if skill_parts else ""
+                    # `/skill <alias>` follows the same dispatch rule as a
+                    # direct `/alias`.  Keep the user's command text intact
+                    # in data["command"]; only the internal lookup is
+                    # canonicalized.
+                    shortcut = self._skill_shortcuts.get(selected_name)
+                    data["skill_name"] = (
+                        shortcut.get("name", selected_name)
+                        if isinstance(shortcut, dict)
+                        else selected_name
+                    )
                     data["arguments"] = skill_parts[1] if len(skill_parts) > 1 else ""
+                elif cmd_info["action"] == "handle_goal" and args.strip():
+                    # Setting a condition (not a clear alias) runs it as a turn
+                    # immediately, mirroring the /mode trailing-prompt mechanism.
+                    if args.strip().lower() not in self._GOAL_CLEAR_ALIASES:
+                        # TASK 1 (--max-turns): parse off an optional leading
+                        # cap flag so the trailing prompt is the condition
+                        # ALONE, not "--max-turns 5 <condition>" verbatim. On
+                        # malformed input, do not queue a trailing prompt --
+                        # _handle_goal re-parses the same (unmodified)
+                        # data["args"] below and reports the error loudly.
+                        try:
+                            _, _goal_remainder = _parse_goal_max_turns(args)
+                        except ValueError:
+                            pass
+                        else:
+                            if _goal_remainder:
+                                data["trailing_prompt"] = _goal_remainder
                 return cmd_info["action"], data
 
             # Check for mode shortcuts (e.g., /plan -> /mode plan)
             shortcut_name = command[1:]  # Remove leading /
-            if shortcut_name in self.MODE_SHORTCUTS:
-                data = {"args": shortcut_name, "command": command}
+            if shortcut_name in self._mode_shortcuts:
+                canonical_name = self._mode_shortcuts[shortcut_name]
+                data = {"args": canonical_name, "command": command}
                 trailing = args.strip()
                 if trailing:
                     if trailing.lower() in ("on", "off"):
                         # Exact "on"/"off" → mode control, not trailing prompt
-                        data["args"] = f"{shortcut_name} {trailing}"
+                        data["args"] = f"{canonical_name} {trailing}"
                     else:
                         # Trailing text → force activation + queue as prompt
-                        data["args"] = f"{shortcut_name} on"
+                        data["args"] = f"{canonical_name} on"
                         data["trailing_prompt"] = trailing
                 return "handle_mode", data
 
@@ -490,12 +665,10 @@ class CommandProcessor:
             # canonical skill name when the lookup key is an alias (the
             # skill's `shortcut:` frontmatter field). Older skills bundles
             # don't populate "name" — fall back to the lookup key.
-            if shortcut_name in self.SKILL_SHORTCUTS:
-                entry = self.SKILL_SHORTCUTS[shortcut_name]
+            def _dispatch_skill_shortcut(name: str) -> tuple[str, dict[str, Any]]:
+                entry = self._skill_shortcuts[name]
                 canonical = (
-                    entry.get("name", shortcut_name)
-                    if isinstance(entry, dict)
-                    else shortcut_name
+                    entry.get("name", name) if isinstance(entry, dict) else name
                 )
                 return (
                     "load_skill",
@@ -505,6 +678,22 @@ class CommandProcessor:
                         "command": command,
                     },
                 )
+
+            if shortcut_name in self._skill_shortcuts:
+                return _dispatch_skill_shortcut(shortcut_name)
+
+            # Defense-in-depth: SKILL_SHORTCUTS is populated once, additively,
+            # at __init__ time (see _populate_skill_shortcuts). Skills sourced
+            # from @namespace:skills packs resolve LAZILY on first
+            # provider:request, which happens AFTER that startup snapshot --
+            # so a miss here does not necessarily mean the command is
+            # unknown. Refresh against the live skills_discovery capability
+            # and recheck once before giving up. Cheap (a dict read off an
+            # already-resolved capability) and fails soft if the capability
+            # is absent, exactly like the initial population.
+            self._populate_skill_shortcuts()
+            if shortcut_name in self._skill_shortcuts:
+                return _dispatch_skill_shortcut(shortcut_name)
 
             return "unknown_command", {"command": command}
 
@@ -560,6 +749,12 @@ class CommandProcessor:
 
         if action == "handle_mode":
             return await self._handle_mode(data.get("args", ""))
+
+        if action == "handle_goal":
+            return await self._handle_goal(data.get("args", ""))
+
+        if action == "handle_provider":
+            return await self._handle_provider(data.get("args", ""))
 
         if action == "list_modes":
             return await self._list_modes()
@@ -844,8 +1039,7 @@ class CommandProcessor:
 
             # Description gets the remaining space: total - indent(4) - name - gap(3)
             desc_max = terminal_cols - 4 - name_col - 3
-            if desc_max < 10:
-                desc_max = 10  # minimum visible width
+            desc_max = max(desc_max, 10)  # minimum visible width
 
             for name, description, advertised in source_modes:
                 hidden_sfx = " (hidden)" if not advertised else ""
@@ -1043,6 +1237,507 @@ class CommandProcessor:
         context = self.session.coordinator.get("context")
         if context and hasattr(context, "clear"):
             await context.clear()
+        # /clear also clears any active goal (parity with Claude Code's /goal).
+        self.session.coordinator.session_state["goal"] = None
+
+    async def _handle_goal(self, args: str) -> str:
+        """Handle /goal command: set, clear, or show status of an active goal.
+
+        A goal is a plain string condition plus loop-tracking state (see
+        docs/GOAL_COMMAND.md). Setting one stores it in session_state; the
+        orchestrator (loop-streaming's execute()) is responsible for running
+        the actual auto-continue evaluation loop -- this method only owns
+        the state transition and status text.
+        """
+        args = args.strip()
+        session_state = self.session.coordinator.session_state
+        goal = session_state.get("goal")
+
+        if not args:
+            if not goal:
+                return "No goal active. Usage: /goal <condition>"
+            cap = goal.get("cap")
+            turns_used = goal.get("turns_used", 0)
+            turns_label = f"{turns_used}/{cap}" if cap else f"{turns_used} (unlimited)"
+            continuations = goal.get("continuations", 0)
+            reasons = goal.get("reasons") or []
+            lines = [
+                f"Goal: {goal['condition']}",
+                f"Turns evaluated: {turns_label}",
+                f"Continuations (sent back to assistant): {continuations}",
+                f"Last evaluator reason: {goal.get('last_reason') or '(none yet)'}",
+            ]
+            if len(reasons) > 1:
+                lines.append("Recent reasons:")
+                lines.extend(f"  - {r}" for r in reasons[-3:])
+            return "\n".join(lines)
+
+        if args.lower() in self._GOAL_CLEAR_ALIASES:
+            if goal:
+                session_state["goal"] = None
+                return f"Goal cleared: {goal['condition']}"
+            return "No goal active."
+
+        # Parse an optional leading cap flag off the front of args. Fail
+        # loud on malformed input -- do not set a goal, do not silently
+        # fall back to unlimited. No flag means unlimited -- that's the
+        # deliberate default (docs/decisions/ADR-0005-goal-unlimited-by-default.md).
+        try:
+            cap, condition = _parse_goal_max_turns(args)
+        except ValueError as e:
+            return f"Goal not set: {e}"
+
+        if not condition:
+            return (
+                f"Goal not set: missing condition text after "
+                f"{_GOAL_MAX_TURNS_FLAG} N. Usage: /goal "
+                f"[{_GOAL_MAX_TURNS_FLAG} N] <condition>"
+            )
+
+        # Expand @mentions in the condition once, here, at set time --
+        # snapshot semantics (see docs/GOAL_COMMAND.md). The condition is
+        # re-sent to the evaluator model every turn; without this it would
+        # see the literal "@file" token forever instead of the file's
+        # content.
+        condition = await process_runtime_mentions(self.session, condition)
+
+        session_state["goal"] = {
+            "condition": condition,
+            "turns_used": 0,
+            "last_reason": None,
+            "cap": cap,
+            "reasons": [],
+            "continuations": 0,
+            "no_tool_turns": 0,
+            "escalated": False,
+        }
+        # Don't echo the condition back -- the user just typed it and can
+        # already see it. Surface only what they couldn't already see:
+        # whether a turn cap is in effect.
+        cap_suffix = f" (max {cap} turns)" if cap else " (unlimited turns)"
+        return f"Goal set{cap_suffix}."
+
+    # === /provider: pin/unpin the conversation-scope provider ===
+    #
+    # Provider selection is ORCHESTRATOR policy, not app policy (see
+    # amplifier_module_loop_streaming.ConversationProviderPin). This app
+    # layer only asks the 'conversation.provider_pin' capability and
+    # reports what it says -- it never selects a provider itself, and
+    # never claims a switch has happened before the capability confirms
+    # it. If the capability isn't registered, this orchestrator doesn't
+    # support pinning and we must say so instead of pretending to succeed.
+
+    def _current_orchestrator_name(self) -> str | None:
+        """Best-effort orchestrator module name, for error messages only."""
+        raw_config = self.session.coordinator.config
+        session_config = (
+            raw_config.get("session", {}) if isinstance(raw_config, dict) else {}
+        )
+        if not isinstance(session_config, dict):
+            return None
+        value = session_config.get("orchestrator")
+        if isinstance(value, dict):
+            module = value.get("module")
+            return module if isinstance(module, str) else None
+        if isinstance(value, str):
+            return value
+        return None
+
+    def _provider_pin_unavailable_message(self) -> str:
+        """Refusal text when 'conversation.provider_pin' isn't registered.
+
+        Must be shown instead of any success/status claim -- see
+        REQUIRED BEHAVIORS #1: do not write config, do not report success.
+        """
+        orchestrator_name = self._current_orchestrator_name()
+        where = f" ('{orchestrator_name}')" if orchestrator_name else ""
+        return (
+            f"Provider pinning is not supported by this session's "
+            f"orchestrator{where}: the 'conversation.provider_pin' capability "
+            f"is not registered, so /provider cannot pin, unpin, or confirm "
+            f"an active provider mid-session.\n"
+            f"Providers can only be changed by restarting with a different "
+            f"configuration."
+        )
+
+    @staticmethod
+    def _dim(text: str) -> str:
+        """Wrap text in Rich's dim markup -- this file's existing convention
+        for de-emphasized/receipt output (see the ~26 other ``[dim]`` sites).
+
+        The REPL prints command results as ``[cyan]{result}[/cyan]``, so this
+        nests to dim-cyan rather than replacing the colour.
+        """
+        return f"[dim]{text}[/dim]"
+
+    @staticmethod
+    def _markup_safe(text: str) -> str:
+        """Escape a provider name for interpolation into Rich markup.
+
+        These transition strings are the only /provider messages that carry
+        markup, so a mount name containing ``[`` must not be able to open a
+        style tag (or swallow the rest of the line).
+        """
+        from rich.markup import escape
+
+        return escape(text)
+
+    def _provider_pin_teach_line(self) -> str | None:
+        """The one-time teaching line, or None once it has been shown.
+
+        Progressive disclosure: the scope/experimental context is taught on
+        the first ``/provider use`` of a session and never repeated.
+
+        DEGRADATION IS ONE-DIRECTIONAL BY CONSTRUCTION. The flag gates ONLY
+        whether this extra line is appended -- never which message is chosen,
+        never whether the pin happened. So a lost, missing, or unwritable
+        session_state costs at most one redundant line; it can never produce
+        a wrong or misleading message. Any failure therefore defaults to
+        SHOWING the line, not suppressing it.
+        """
+        try:
+            session_state = self.session.coordinator.session_state
+            if session_state.get(self._PROVIDER_PIN_HINT_KEY):
+                return None
+            session_state[self._PROVIDER_PIN_HINT_KEY] = True
+        except Exception:
+            # No usable session state -- fall through and teach again.
+            logger.debug("provider pin hint flag unavailable", exc_info=True)
+        return self._PROVIDER_PIN_HINT_LINE
+
+    @staticmethod
+    def _provider_model_for_display(provider: Any) -> str | None:
+        """Best-effort default model name via the Provider protocol's
+        synchronous ``get_info()`` (no network I/O) -- display only, never
+        used to make a routing decision."""
+        try:
+            info = provider.get_info()
+        except Exception:
+            return None
+        defaults = getattr(info, "defaults", None)
+        if not isinstance(defaults, dict):
+            return None
+        model = defaults.get("model")
+        return model if isinstance(model, str) else None
+
+    @staticmethod
+    def _provider_priority_for_display(provider: Any) -> int:
+        """Mirrors the tie-break amplifier_module_loop_streaming's
+        ``_select_provider`` reads (attribute, then config, then default
+        100) -- display only, so the status view matches automatic
+        selection without this app layer making that selection itself."""
+        if hasattr(provider, "priority"):
+            return provider.priority
+        config = getattr(provider, "config", None)
+        if isinstance(config, dict):
+            return config.get("priority", 100)
+        return 100
+
+    def _render_provider_status(self, pin: Any) -> str:
+        """Render mounted providers, their models/priorities, and whether
+        the conversation is pinned or automatic (REQUIRED BEHAVIORS: show
+        mounted providers, mark which is active, state pin state)."""
+        mounted = self.session.coordinator.get("providers") or {}
+        lines = ["Conversation providers (experimental):"]
+
+        if not mounted:
+            lines.append("  (none mounted)")
+            if pin is None:
+                lines.append("")
+                lines.append(self._provider_pin_unavailable_message())
+            return "\n".join(lines)
+
+        pinned_name: str | None = None
+        if pin is not None:
+            try:
+                pinned_name = pin.current()
+            except Exception:
+                pinned_name = None
+
+        rows = [
+            (
+                name,
+                self._provider_model_for_display(provider),
+                self._provider_priority_for_display(provider),
+            )
+            for name, provider in sorted(mounted.items())
+        ]
+
+        # Display-only: which mount priority ordering would pick right now,
+        # when unpinned. This mirrors the orchestrator's own tie-break so
+        # the status view is informative, but it is never used to decide
+        # anything -- the per-turn usage line remains the real confirmation.
+        priority_winner = None
+        if pin is not None and pinned_name is None and rows:
+            priority_winner = min(rows, key=lambda r: r[2])[0]
+
+        for name, model, priority in rows:
+            model_label = model or "(unknown)"
+            if name == pinned_name:
+                marker, suffix = "\u2605 ", "  [pinned, active]"
+            elif name == priority_winner:
+                marker, suffix = "\u2605 ", "  [active by priority]"
+            else:
+                marker, suffix = "  ", ""
+            lines.append(
+                f"{marker}{name:<24} model={model_label:<28} priority={priority}{suffix}"
+            )
+
+        lines.append("")
+        if pin is None:
+            # Capability absent: the refusal is the whole message. Do NOT
+            # append the usage caveat here -- same principle that keeps the
+            # (experimental) tag off the error paths.
+            lines.append(self._provider_pin_unavailable_message())
+            return "\n".join(lines)
+
+        if pinned_name is not None:
+            lines.append(f"Selection: pinned to '{pinned_name}'.")
+        else:
+            lines.append(
+                "Selection: automatic (priority order). The \u2605 above shows "
+                "what priority ordering currently favors; the orchestrator "
+                "resolves the actual provider each turn -- confirm via the "
+                "per-turn usage line."
+            )
+        lines.append(self._PROVIDER_USAGE_CAVEAT)
+
+        return "\n".join(lines)
+
+    # === /provider test | /provider models: read-only diagnostics ===
+    #
+    # Unlike 'use'/'auto', these two are NEVER gated on the
+    # 'conversation.provider_pin' capability -- they answer "why can't I
+    # pin/why is nothing answering", which is exactly the question that
+    # matters most when the pin capability is absent or refusing. Gating
+    # them on that same capability would remove the diagnostic exactly
+    # when it's needed.
+    #
+    # They also intentionally query THIS SESSION'S MOUNTED providers
+    # (coordinator.get("providers")), never settings.yaml -- that's the
+    # entire reason to run them mid-conversation instead of dropping to a
+    # shell for `amplifier provider test`/`amplifier provider models`. If
+    # the mounted set and settings.yaml disagree, the session's live
+    # reality is what the user needs to see.
+
+    def _unknown_provider_message(self, name: str, mounted: dict[str, Any]) -> str:
+        """Refusal text for a name that isn't currently mounted.
+
+        Names what IS mounted rather than a bare failure -- matches the
+        wording ConversationProviderPin.pin() already uses for the same
+        situation (see the module docstring's WHY: this is the message a
+        failed pin sends the user here to investigate).
+
+        Deliberately NOT tagged (experimental) or dim -- matches the
+        capability-absent and unmounted-provider refusals from 'use': the
+        refusal is the whole message, tagging or dimming would dilute it.
+        """
+        available = ", ".join(sorted(mounted)) if mounted else "(none)"
+        return (
+            f"\u2717 provider {name!r} is not mounted in this session. "
+            f"Mounted providers: {available}"
+        )
+
+    def _resolve_diagnostic_targets(
+        self, name: str
+    ) -> tuple[dict[str, Any], str | None]:
+        """Resolve which mounted provider(s) a diagnostic subcommand
+        should target: all of them (no name given), or exactly one.
+
+        Returns ``(targets, error)``. ``error`` is set (and ``targets``
+        empty) only when a name was given but isn't mounted.
+        """
+        mounted: dict[str, Any] = self.session.coordinator.get("providers") or {}
+        if not name:
+            return mounted, None
+        if name not in mounted:
+            return {}, self._unknown_provider_message(name, mounted)
+        return {name: mounted[name]}, None
+
+    async def _handle_provider_test(self, name: str) -> str:
+        """`/provider test [name]` -- connectivity check against this
+        session's mounted providers. No name tests all of them,
+        concurrently (see class docstring above for why this is never
+        gated on the pin capability, and always live-session-scoped).
+
+        Reuses provider_diagnostics.test_provider_connectivity so "ok"
+        means exactly what `amplifier provider test` means (list_models()
+        succeeds) -- the two surfaces cannot silently disagree.
+        """
+        targets, error = self._resolve_diagnostic_targets(name)
+        if error:
+            return error
+        if not targets:
+            return "Provider test (experimental):\n  (no providers mounted in this session)"
+
+        # Network I/O in an interactive REPL: tell the user before the
+        # (possibly multi-second, possibly multi-provider) wait rather
+        # than freezing silently. Run all targets concurrently -- and each
+        # is individually timeout-bounded (see test_provider_connectivity)
+        # -- so one slow/hung provider can't stall the others or the
+        # session.
+        plural = "" if len(targets) == 1 else "s"
+        console.print(self._dim(f"Testing {len(targets)} provider{plural}..."))
+
+        results = await asyncio.gather(
+            *(test_provider_connectivity(n, p) for n, p in sorted(targets.items()))
+        )
+
+        lines = ["Provider test (experimental):"]
+        for r in results:
+            mark = "\u2713" if r.ok else "\u2717"
+            lines.append(f"  {mark} {r.name:<24} {r.elapsed_s:>5.1f}s  {r.detail}")
+        return "\n".join(lines)
+
+    async def _handle_provider_models(self, name: str) -> str:
+        """`/provider models [name]` -- list the models a mounted, LIVE
+        provider actually offers right now. No name given means "the
+        provider actually answering this conversation" (pinned if
+        pinned, else the priority winner) -- mirroring the CLI's own
+        "uses current provider" default, translated to session terms.
+
+        Never gated on the pin capability -- see class docstring above.
+        """
+        # Shares _resolve_diagnostic_targets with /provider test: a named,
+        # unmounted provider is refused (naming what IS mounted) the same
+        # way in both -- including when nothing at all is mounted, where
+        # the unknown-name refusal still fires rather than being masked by
+        # a generic "nothing mounted" message.
+        targets, error = self._resolve_diagnostic_targets(name)
+        if error:
+            return error
+        if not targets:
+            return "Provider models (experimental):\n  (no providers mounted in this session)"
+
+        if name:
+            target_name = name
+        else:
+            # No name: use whichever provider is actually answering right
+            # now -- pinned if pinned, else the priority winner -- so
+            # "/provider models" with no argument means "the provider
+            # currently in play", mirroring the CLI's own "uses current
+            # provider" default in session terms.
+            pin = self.session.coordinator.get_capability("conversation.provider_pin")
+            pinned_name: str | None = None
+            if pin is not None:
+                try:
+                    pinned_name = pin.current()
+                except Exception:
+                    pinned_name = None
+            if pinned_name and pinned_name in targets:
+                target_name = pinned_name
+            else:
+                target_name = min(
+                    targets,
+                    key=lambda n: self._provider_priority_for_display(targets[n]),
+                )
+        target_provider = targets[target_name]
+
+        console.print(self._dim(f"Fetching models for '{target_name}'..."))
+
+        try:
+            models = await asyncio.wait_for(
+                invoke_list_models(target_provider), _PROVIDER_DIAGNOSTIC_TIMEOUT_S
+            )
+        except TimeoutError:
+            return f"\u2717 {target_name}: timed out after {_PROVIDER_DIAGNOSTIC_TIMEOUT_S:.0f}s"
+        except Exception as e:
+            return f"\u2717 {target_name}: {type(e).__name__}: {e}"
+
+        if not models:
+            return f"Provider models (experimental):\n  {target_name}: (no models reported)"
+
+        lines = [f"Models for '{target_name}' (experimental):"]
+        lines.extend(f"  {format_model_line(model)}" for model in models)
+        return "\n".join(lines)
+
+    async def _handle_provider(self, args: str) -> str:
+        """Handle /provider: status (no args), 'use <name>' to pin, or
+        'auto' to unpin. See REQUIRED BEHAVIORS in the task spec this
+        command was built from:
+
+        1. Capability absent -> refuse loudly, no config write, no success.
+        2. pin() ValueError -> clean user-facing error, not a traceback.
+        3. Never claim anything that isn't already true when it prints. The
+           transition messages are past-tense/state-descriptive only -- see
+           _PROVIDER_PIN_HINT_LINE's block comment for why the older "takes
+           effect on the NEXT turn" phrasing was removed rather than
+           reworded.
+        4. Report scope accurately: top-level conversation only. Taught once
+           per session via the hint line, not repeated on every pin.
+        """
+        args = args.strip()
+        parts = args.split(maxsplit=1)
+        subcmd = parts[0].lower() if parts else ""
+
+        pin = self.session.coordinator.get_capability("conversation.provider_pin")
+
+        if not subcmd:
+            return self._render_provider_status(pin)
+
+        # 'test' and 'models' are read-only diagnostics over THIS SESSION'S
+        # mounted providers -- deliberately never gated on `pin` (see the
+        # block comment above _handle_provider_test/_handle_provider_models):
+        # they're the answer to "why isn't pinning working", so gating them
+        # on the same capability that might be missing/refusing would
+        # remove the diagnostic exactly when it's needed.
+        if subcmd == "test":
+            name = parts[1].strip() if len(parts) > 1 else ""
+            return await self._handle_provider_test(name)
+
+        if subcmd == "models":
+            name = parts[1].strip() if len(parts) > 1 else ""
+            return await self._handle_provider_models(name)
+
+        if subcmd in ("use", "auto") and pin is None:
+            return self._provider_pin_unavailable_message()
+
+        if subcmd == "use":
+            name = parts[1].strip() if len(parts) > 1 else ""
+            if not name:
+                return (
+                    "Usage: /provider use <name>. Run /provider to see "
+                    "mounted providers."
+                )
+            # Read the prior pin BEFORE pinning so the no-op case can be
+            # told apart from a real change. Still call pin() either way --
+            # it re-validates that the name is mounted, so "already pinned"
+            # can never be reported for a provider that has since been
+            # unmounted (that raises the normal, loud ValueError instead).
+            try:
+                previous = pin.current()
+            except Exception:
+                previous = None
+            try:
+                pin.pin(name)
+            except ValueError as e:
+                return f"\u2717 {e}"
+
+            safe_name = self._markup_safe(name)
+            if previous == name:
+                # No-op: say so rather than implying something changed.
+                return self._dim(f"\U0001f4cc already pinned: {safe_name}")
+
+            lines = [self._dim(f"\U0001f4cc pinned: {safe_name}")]
+            teach = self._provider_pin_teach_line()
+            if teach:
+                lines.append(self._dim(teach))
+            return "\n".join(lines)
+
+        if subcmd == "auto":
+            previous = pin.unpin()
+            if previous is None:
+                # Nothing was pinned. Reporting "unpinned" here would be the
+                # untrue-but-plausible confirmation this feature exists to
+                # prevent.
+                return self._dim("not pinned")
+            return self._dim(f"unpinned (was {self._markup_safe(previous)})")
+
+        return (
+            f"Unknown /provider subcommand: {subcmd!r}. "
+            f"Usage: /provider | /provider use <name> | /provider auto | "
+            f"/provider test <name> | /provider models <name>"
+        )
 
     async def _rename_session(self, new_name: str) -> str:
         """Rename the current session."""
@@ -1053,23 +1748,11 @@ class CommandProcessor:
         session_id = self.session.coordinator.session_id
 
         try:
-            from datetime import datetime, UTC
             from .session_store import SessionStore
 
             store = SessionStore()
-            if not store.exists(session_id):
-                return f"Session {session_id[:8]}... not found in storage"
-
-            # Update the name in metadata
-            store.update_metadata(
-                session_id,
-                {
-                    "name": new_name[:50],  # Limit name length
-                    "name_generated_at": datetime.now(UTC).isoformat(),
-                },
-            )
-
-            return f"✓ Session renamed to: {new_name[:50]}"
+            metadata = store.rename(session_id, new_name)
+            return f"✓ Session renamed to: {metadata['name']}"
 
         except Exception as e:
             return f"Failed to rename session: {e}"
@@ -1087,8 +1770,8 @@ class CommandProcessor:
         # Check if session fork utilities are available
         try:
             from amplifier_foundation.session import (
-                fork_session,
                 count_turns,
+                fork_session_in_memory,
                 get_turn_summary,
             )
         except ImportError:
@@ -1097,8 +1780,9 @@ class CommandProcessor:
         store = SessionStore()
         session_id = self.session.coordinator.session_id
         session_dir = store.base_dir / session_id
+        root_state = self.session.coordinator.get_capability("cli.shared_root_state")
 
-        if not session_dir.exists():
+        if root_state is None and not session_dir.exists():
             return f"Error: Session directory not found: {session_dir}"
 
         # Get current messages to count turns
@@ -1126,6 +1810,19 @@ class CommandProcessor:
 
         if len(parts) >= 2:
             custom_name = parts[1]
+
+        if custom_name:
+            from .shared_root_state import list_shared_root_ids
+
+            try:
+                if (
+                    custom_name == session_id
+                    or store.exists(custom_name)
+                    or custom_name in list_shared_root_ids()
+                ):
+                    return f"Error: Fork target '{custom_name}' already exists."
+            except Exception as exc:
+                return f"Error checking fork target: {exc}"
 
         # If no turn specified, show turn previews (most recent first)
         if turn is None:
@@ -1164,20 +1861,91 @@ class CommandProcessor:
 
         # Perform the fork
         try:
-            result = fork_session(
-                session_dir,
-                turn=turn,
-                new_session_id=custom_name,
-                include_events=True,
-            )
+            if root_state is not None:
+                # This root already owns Foundation's lock.  Fork from its
+                # live context rather than reacquiring the same lock or
+                # reading a potentially older on-disk history.
+                result = fork_session_in_memory(
+                    messages, turn=turn, parent_id=session_id
+                )
+                child_id = custom_name or result.session_id
+                now = datetime.now(UTC).isoformat()
+                shared_parent = root_state.read(store)
+                parent_messages = messages
+                parent_metadata = (
+                    shared_parent[1]
+                    if shared_parent is not None
+                    else store.get_metadata_if_exists(session_id)
+                )
+                child_messages = result.messages or []
+                from .cost_history import build_fork_cost_boundary
+
+                boundary = build_fork_cost_boundary(
+                    parent_dir=session_dir,
+                    parent_id=session_id,
+                    parent_messages=parent_messages,
+                    parent_metadata=parent_metadata,
+                    fork_turn=result.forked_from_turn,
+                    child_messages=child_messages,
+                )
+                store.save_new(
+                    child_id,
+                    child_messages,
+                    {
+                        "session_id": child_id,
+                        "parent_id": session_id,
+                        "forked_from_turn": result.forked_from_turn,
+                        "fork_cost_boundary": boundary,
+                        "forked_at": now,
+                        "created": now,
+                        "turn_count": count_turns(child_messages),
+                        "bundle": parent_metadata.get("bundle", self.bundle_name),
+                        "model": parent_metadata.get("model"),
+                    },
+                )
+                result.session_id = child_id
+            else:
+                child_id = custom_name or str(uuid.uuid4())
+                from .cost_history import build_fork_cost_boundary
+                from .shared_root_state import load_root_resume
+
+                parent_messages, parent_metadata = load_root_resume(store, session_id)
+                result = fork_session_in_memory(
+                    parent_messages, turn=turn, parent_id=session_id
+                )
+                child_messages = result.messages or []
+                boundary = build_fork_cost_boundary(
+                    parent_dir=session_dir,
+                    parent_id=session_id,
+                    parent_messages=parent_messages,
+                    parent_metadata=parent_metadata,
+                    fork_turn=result.forked_from_turn,
+                    child_messages=child_messages,
+                )
+                now = datetime.now(UTC).isoformat()
+                store.save_new(
+                    child_id,
+                    child_messages,
+                    {
+                        "session_id": child_id,
+                        "parent_id": session_id,
+                        "forked_from_turn": result.forked_from_turn,
+                        "fork_cost_boundary": boundary,
+                        "forked_at": now,
+                        "created": now,
+                        "turn_count": count_turns(child_messages),
+                        "bundle": parent_metadata.get("bundle", self.bundle_name),
+                        "model": parent_metadata.get("model"),
+                    },
+                )
+                result.session_id = child_id
 
             lines = [
                 f"✓ Forked session created: {result.session_id}",
                 f"  Messages: {result.message_count}",
                 f"  Forked at turn: {result.forked_from_turn} of {max_turns}",
             ]
-            if result.events_count > 0:
-                lines.append(f"  Events copied: {result.events_count}")
+            lines.append("  Event history remains with its original owners.")
             lines.append("")
             lines.append(
                 f"Resume with: amplifier session resume {result.session_id[:8]}"
@@ -1217,8 +1985,16 @@ class CommandProcessor:
                         lines.append(f"  /{name}")
 
         # Add dynamic skills section if skills are available
-        # Use cached SKILL_SHORTCUTS (same source as process_input) for consistency
-        shortcuts = self.SKILL_SHORTCUTS
+        # Refresh the cache first so displayed shortcuts reflect skills that
+        # resolved lazily (e.g. @namespace:skills packs) after __init__'s
+        # startup snapshot -- then use SKILL_SHORTCUTS (same source as
+        # process_input) for consistency.
+        self._populate_skill_shortcuts()
+        # Keep the legacy public class cache visible to callers that populated
+        # it directly before per-session snapshots existed.  Completion and
+        # dispatch deliberately use only _skill_shortcuts, so this compatibility
+        # display path cannot offer a shortcut the dispatcher would reject.
+        shortcuts = self._skill_shortcuts or self.SKILL_SHORTCUTS
         if shortcuts:
             lines.append("")
             lines.append("Skill Commands:")
@@ -2341,15 +3117,24 @@ class CommandProcessor:
             available = ", ".join(s[0] for s in skills) if skills else "none"
             return False, f"Unknown skill: {skill_name}. Available: {available}"
 
-        # Construct synthetic prompt for session.execute()
+        # Construct synthetic prompt for session.execute().
+        #
+        # When the user supplies argument text (e.g. `/council <target>`), the
+        # model MUST forward it as the load_skill `arguments` parameter. This is
+        # the only channel by which the text reaches a fork skill's $ARGUMENTS:
+        # a forked sub-session cannot see this parent conversation, so passing it
+        # as "additional context" here is not enough on its own.
         if arguments:
             return (
                 True,
-                f'Use the load_skill tool to load the skill "{skill_name}". Additional context from the user: {arguments}',
+                f'Use the load_skill tool to load the skill "{skill_name}", '
+                f"passing the user's input as the `arguments` parameter "
+                f'(load_skill(skill_name="{skill_name}", arguments=...)) so the skill '
+                f"receives it — this is required for fork skills, which cannot otherwise "
+                f"see it. The user's input is: {arguments}",
             )
         else:
             return True, f'Use the load_skill tool to load the skill "{skill_name}".'
-
 
 
 def get_module_search_paths() -> list[Path]:
@@ -2367,27 +3152,14 @@ def get_module_search_paths() -> list[Path]:
         paths.append(project_modules)
 
     # Then user modules
-    user_modules = Path.home() / ".amplifier" / "modules"
+    user_modules = get_amplifier_home() / "modules"
     if user_modules.exists():
         paths.append(user_modules)
 
     return paths
 
 
-@click.group(cls=AmplifierGroup, invoke_without_command=True)
-@click.version_option(
-    version=f"{get_version()} (core {get_core_version()})",
-    prog_name="amplifier",
-)
-@click.option(
-    "--install-completion",
-    is_flag=False,
-    flag_value="auto",
-    default=None,
-    help="Install shell completion for the specified shell (bash, zsh, or fish)",
-)
-@click.pass_context
-def cli(ctx, install_completion):
+def _cli_callback(ctx, install_completion):
     """Amplifier - AI-powered modular development platform."""
     # Handle --install-completion flag
     if install_completion:
@@ -2405,7 +3177,7 @@ def cli(ctx, install_completion):
                 '  [cyan]Zsh:   eval "$(_AMPLIFIER_COMPLETE=zsh_source amplifier)"[/cyan]'
             )
             console.print(
-                "  [cyan]Fish:  _AMPLIFIER_COMPLETE=fish_source amplifier > ~/.config/fish/completions/amplifier.fish[/cyan]"
+                "  [cyan]Fish:  _AMPLIFIER_COMPLETE=fish_source amplifier | source[/cyan]"
             )
             ctx.exit(1)
 
@@ -2422,22 +3194,23 @@ def cli(ctx, install_completion):
                 f"[green]✓ Completion already configured in {config_file}[/green]\n"
             )
             console.print("[dim]To use in this terminal:[/dim]")
-            if shell == "fish":
-                console.print(f"  [cyan]source {config_file}[/cyan]")
-            else:
-                console.print(f"  [cyan]source {config_file}[/cyan]")
+            console.print(
+                f"  source {shlex.quote(str(config_file))}", markup=False, soft_wrap=True
+            )
             console.print("\n[dim]Already active in new terminals.[/dim]")
             ctx.exit(0)
 
         # Check if safe to auto-install
-        if _can_safely_modify(config_file):
+        if _can_safely_modify(config_file, shell):
             # Auto-install!
             success = _install_completion_to_config(config_file, shell)
 
             if success:
                 console.print(f"[green]✓ Added completion to {config_file}[/green]\n")
                 console.print("[dim]To activate:[/dim]")
-                console.print(f"  [cyan]source {config_file}[/cyan]")
+                console.print(
+                    f"  source {shlex.quote(str(config_file))}", markup=False, soft_wrap=True
+                )
                 console.print("\n[dim]Or start a new terminal.[/dim]")
                 ctx.exit(0)
 
@@ -2464,7 +3237,7 @@ def cli(ctx, install_completion):
         )
 
 
-async def _process_runtime_mentions(session: AmplifierSession, prompt: str) -> str:
+async def process_runtime_mentions(session: AmplifierSession, prompt: str) -> str:
     """Process @mentions in user input at runtime.
 
     Returns the prompt with <context_file> XML blocks prepended for any resolved
@@ -2495,12 +3268,111 @@ async def _process_runtime_mentions(session: AmplifierSession, prompt: str) -> s
     )
 
 
-def _create_prompt_session(get_active_mode: Callable | None = None) -> PromptSession:
+def _escape_prompt_text(text: str) -> str:
+    """Escape a value for literal interpolation into prompt_toolkit ``HTML()``.
+
+    ``HTML()`` parses its argument as markup, so a mode or provider name
+    containing ``<`` or ``&`` would otherwise raise -- inside a callable that
+    runs on every keystroke. Quotes are deliberately left alone: these values
+    are interpolated as element text, never as attribute values.
+    """
+    return html.escape(text, quote=False)
+
+
+def _pinned_provider_name(session: Any) -> str | None:
+    """The pinned conversation provider's mount name, or None.
+
+    Reads the orchestrator's ``conversation.provider_pin`` capability live
+    (see ``amplifier_module_loop_streaming.ConversationProviderPin``) so the
+    prompt indicator tracks ``/provider use`` and ``/provider auto`` without
+    the app keeping its own copy of the pin state -- a copy could disagree
+    with the orchestrator, which is exactly what this feature exists to
+    prevent.
+
+    Returns None when the capability is absent (this orchestrator does not
+    support pinning) or when nothing is pinned. Both cases mean "no
+    indicator", so the prompt renders byte-for-byte as it did before this
+    feature existed.
+
+    Cost: one capability lookup plus one attribute read. This is called on
+    every keystroke render -- see ``_build_prompt_message``.
+    """
+    pin = session.coordinator.get_capability("conversation.provider_pin")
+    if pin is None:
+        return None
+    name = pin.current()
+    return name if isinstance(name, str) and name else None
+
+
+def _build_prompt_message(
+    get_active_mode: Callable | None = None,
+    get_pinned_provider: Callable | None = None,
+) -> HTML:
+    """Build the REPL prompt, composing the optional indicators.
+
+    Renders (mode leftmost, then pin, then the prompt caret)::
+
+        unpinned:        >
+        pinned:          [pin anthropic-haiku]>
+        pinned + mode:   [plan][pin anthropic-haiku]>
+
+    (``pin`` above is the U+1F4CC pushpin glyph.) The pin indicator shows
+    the FULL provider mount name, never truncated: the user pinned by mount
+    name and several names share a model family (anthropic-fable /
+    anthropic-opus / anthropic-sonnet / anthropic-haiku), so shortening it
+    would destroy the only information the indicator carries.
+
+    MUST NOT RAISE. This runs on every keystroke render, so an exception
+    here would make the session unusable. Every getter is called defensively
+    and a failing one degrades to "no indicator" -- independently, so one
+    broken getter cannot suppress the other's indicator.
+
+    When neither indicator applies, the returned markup is byte-for-byte
+    identical to the pre-pin prompt.
+    """
+
+    def _indicator(getter: Callable | None) -> str | None:
+        if getter is None:
+            return None
+        try:
+            value = getter()
+        except Exception:
+            # A broken getter costs its indicator, never the prompt.
+            logger.debug("prompt indicator getter failed", exc_info=True)
+            return None
+        if not value:
+            return None
+        # Escape before interpolating into HTML(): an unescaped '<' or '&'
+        # in a mode or provider name would make HTML() raise at render time.
+        return _escape_prompt_text(str(value))
+
+    indicators = ""
+    active_mode = _indicator(get_active_mode)
+    if active_mode:
+        indicators += f"<ansicyan>[{active_mode}]</ansicyan>"
+    pinned_provider = _indicator(get_pinned_provider)
+    if pinned_provider:
+        indicators += f"<ansiyellow>[\U0001f4cc {pinned_provider}]</ansiyellow>"
+
+    try:
+        return HTML(f"\n{indicators}<ansigreen><b>></b></ansigreen> ")
+    except Exception:
+        # Last resort: a bare prompt always beats an unusable session.
+        logger.debug("prompt markup failed to build", exc_info=True)
+        return HTML("\n<ansigreen><b>></b></ansigreen> ")
+
+
+def _create_prompt_session(
+    get_active_mode: Callable | None = None,
+    get_pinned_provider: Callable | None = None,
+    completer: SlashCompleter | None = None,
+    auto_popup_enabled: bool = True,
+) -> PromptSession:
     """Create configured PromptSession for REPL.
 
     Provides:
     - Persistent history at ~/.amplifier/projects/<project-slug>/repl_history
-    - Dynamic prompt that shows [mode] indicator when a mode is active
+    - Dynamic prompt that shows [mode] and [pin] indicators when active
     - Green prompt styling matching Rich console
     - History search with Ctrl-R
     - Multi-line input with Ctrl-J
@@ -2508,6 +3380,12 @@ def _create_prompt_session(get_active_mode: Callable | None = None) -> PromptSes
 
     Args:
         get_active_mode: Optional callable that returns the current active mode name
+        get_pinned_provider: Optional callable that returns the pinned
+            conversation provider's mount name (see ``_pinned_provider_name``)
+        completer: Optional snapshot-backed slash completer for the REPL.
+        auto_popup_enabled: Whether typing a leading slash automatically opens
+            completion menus for command names and known argument choices. Tab
+            completion remains available.
 
     Returns:
         Configured PromptSession instance
@@ -2521,9 +3399,7 @@ def _create_prompt_session(get_active_mode: Callable | None = None) -> PromptSes
     from amplifier_app_cli.project_utils import get_project_slug
 
     project_slug = get_project_slug()
-    history_path = (
-        Path.home() / ".amplifier" / "projects" / project_slug / "repl_history"
-    )
+    history_path = get_amplifier_home() / "projects" / project_slug / "repl_history"
 
     # Ensure project directory exists
     history_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2538,6 +3414,98 @@ def _create_prompt_session(get_active_mode: Callable | None = None) -> PromptSes
             f"Could not load history from {history_path}: {e}. Using in-memory history for this session."
         )
 
+    ambiguity_hint = False
+
+    def clear_ambiguity_hint() -> None:
+        nonlocal ambiguity_hint
+        ambiguity_hint = False
+
+    def completion_hint() -> str:
+        """Show a short prompt only while its ambiguous menu remains open."""
+        if ambiguity_hint and session.default_buffer.complete_state is not None:
+            return "Type more or choose"
+        return ""
+
+    def start_slash_completion(buffer: Buffer) -> None:
+        """Open an unselected automatic menu only at a safe current position."""
+        if (
+            auto_popup_enabled
+            and completer is not None
+            and SlashCompleter.is_automatic_completion_position(
+                buffer.text, buffer.cursor_position
+            )
+        ):
+            if (
+                buffer.complete_state is not None
+                and buffer.complete_state.current_completion is None
+            ):
+                # Prompt-toolkit keeps the document from when this menu opened
+                # for Esc/cancel. Renew it after filtering typed input so
+                # cancellation preserves the current prefix.
+                typed_document = buffer.document
+                buffer.cancel_completion()
+                buffer.document = typed_document
+            buffer.start_completion(
+                select_first=False, complete_event=CompleteEvent(text_inserted=True)
+            )
+
+    def restore_unselected_document(buffer: Buffer) -> None:
+        """Close an unselected menu without losing the visible typed document."""
+        typed_document = buffer.document
+        buffer.cancel_completion()
+        buffer.document = typed_document
+
+    def insert_candidate(buffer: Buffer, candidate) -> None:
+        """Replace only the token before the cursor and retain later text."""
+        start = buffer.cursor_position
+        while start and not buffer.text[start - 1].isspace():
+            start -= 1
+        has_delimiter_after = (
+            buffer.cursor_position < len(buffer.text)
+            and buffer.text[buffer.cursor_position].isspace()
+        )
+        buffer.delete_before_cursor(count=buffer.cursor_position - start)
+        insertion = candidate.value
+        if candidate.append_space and not has_delimiter_after:
+            insertion += " "
+        buffer.insert_text(insertion)
+
+    def token_before_cursor(buffer: Buffer) -> str:
+        """Return the complete current token, including its leading slash."""
+        start = buffer.cursor_position
+        while start and not buffer.text[start - 1].isspace():
+            start -= 1
+        return buffer.text[start : buffer.cursor_position]
+
+    def extension_for_prefix(prefix: str, shared: str) -> str:
+        """Extend a case-insensitive match without changing typed case."""
+        shared_prefix = shared[: len(prefix)]
+        if (
+            len(prefix.casefold()) != len(prefix)
+            or len(shared_prefix.casefold()) != len(shared_prefix)
+            or prefix.casefold() != shared_prefix.casefold()
+        ):
+            return ""
+        return shared[len(prefix) :]
+
+    def accept_selected_completion(buffer: Buffer, completion) -> None:
+        """Commit an explicit preview, then offer a known next argument."""
+        state = buffer.complete_state
+        if state is not None:
+            # Complete against the original document so accepting a choice
+            # before an existing delimiter retains that later text intact.
+            original_document = state.original_document
+            buffer.cancel_completion()
+            buffer.document = original_document
+        insert_candidate(
+            buffer,
+            Candidate(
+                completion.display_text,
+                append_space=completion.text.endswith(" "),
+            ),
+        )
+        start_slash_completion(buffer)
+
     # Create key bindings for multi-line support
     kb = KeyBindings()
 
@@ -2548,29 +3516,195 @@ def _create_prompt_session(get_active_mode: Callable | None = None) -> PromptSes
 
     @kb.add("enter")  # Enter submits (even in multiline mode)
     def accept_input(event):
-        """Submit input on Enter."""
-        event.current_buffer.validate_and_handle()
+        """Accept a completion menu selection, otherwise submit input."""
+        nonlocal ambiguity_hint
+        buffer = event.current_buffer
+        if buffer.complete_state:
+            state = buffer.complete_state
+            completion = state.current_completion
+            if completion is not None:
+                clear_ambiguity_hint()
+                accept_selected_completion(buffer, completion)
+                return
 
-    # Dynamic prompt that shows [mode] indicator when a mode is active
+            original = state.original_document
+            if SlashCompleter.is_argument_position(
+                original.text, original.cursor_position
+            ):
+                # Argument candidates are always advisory, including menus
+                # opened manually when automatic popups are disabled.
+                restore_unselected_document(buffer)
+                clear_ambiguity_hint()
+                buffer.validate_and_handle()
+                return
+
+            candidates = (
+                completer.engine.complete(buffer.text, buffer.cursor_position)
+                if completer is not None
+                else []
+            )
+            typed_token = token_before_cursor(buffer)
+            exact = next(
+                (
+                    candidate
+                    for candidate in candidates
+                    if candidate.value.lower() == typed_token.lower()
+                ),
+                None,
+            )
+            if exact is not None or len(candidates) == 1:
+                restore_unselected_document(buffer)
+                insert_candidate(buffer, exact or candidates[0])
+                clear_ambiguity_hint()
+                start_slash_completion(buffer)
+                return
+            if candidates:
+                ambiguity_hint = True
+                return
+            restore_unselected_document(buffer)
+        clear_ambiguity_hint()
+        buffer.validate_and_handle()
+
+    @kb.add("tab", eager=True)
+    @kb.add("c-i", eager=True)
+    def complete_next(event):
+        """Complete an unselected prefix or accept an explicit preview."""
+        buffer = event.current_buffer
+        clear_ambiguity_hint()
+        if buffer.complete_state and buffer.complete_state.current_completion is not None:
+            accept_selected_completion(buffer, buffer.complete_state.current_completion)
+            return
+        if completer is None:
+            return
+        candidates = completer.engine.complete(buffer.text, buffer.cursor_position)
+        if len(candidates) == 1:
+            if buffer.complete_state:
+                restore_unselected_document(buffer)
+            insert_candidate(buffer, candidates[0])
+            start_slash_completion(buffer)
+            return
+        if len(candidates) < 2:
+            return
+        prefix = token_before_cursor(buffer)
+        extension = extension_for_prefix(prefix, longest_common_prefix(candidates))
+        if extension:
+            if buffer.complete_state:
+                restore_unselected_document(buffer)
+            buffer.insert_text(extension)
+        if buffer.complete_state is None:
+            buffer.start_completion(select_first=False)
+
+    @kb.add("s-tab")
+    def complete_previous(event):
+        """Cycle backwards when the completion menu is open."""
+        clear_ambiguity_hint()
+        if event.current_buffer.complete_state:
+            event.current_buffer.complete_previous()
+
+    @kb.add("escape")
+    def cancel_completion(event):
+        """Cancel completion and restore its original input."""
+        clear_ambiguity_hint()
+        if event.current_buffer.complete_state:
+            event.current_buffer.cancel_completion()
+
+    @kb.add("up", filter=has_completions)
+    def completion_up(event):
+        """Navigate the open completion menu without stealing history keys."""
+        clear_ambiguity_hint()
+        event.current_buffer.complete_previous()
+
+    @kb.add("down", filter=has_completions)
+    def completion_down(event):
+        """Navigate the open completion menu without stealing history keys."""
+        clear_ambiguity_hint()
+        event.current_buffer.complete_next()
+
+    @kb.add(" ")
+    def insert_space(event):
+        """Insert a literal boundary unless committing an explicit preview."""
+        buffer = event.current_buffer
+        clear_ambiguity_hint()
+        state = buffer.complete_state
+        if state is not None and state.current_completion is not None:
+            completion = state.current_completion
+            accept_selected_completion(buffer, completion)
+            if not (
+                buffer.document.char_before_cursor.isspace()
+                or buffer.document.current_char.isspace()
+            ):
+                buffer.insert_text(" ")
+            return
+        if state is not None:
+            restore_unselected_document(buffer)
+        buffer.insert_text(" ")
+
+    # Dynamic prompt that shows [mode] and [pin] indicators when active.
+    #
+    # Delegates entirely to _build_prompt_message() -- the composer that
+    # actually handles both indicators, escaping, and defensive per-getter
+    # exception handling (see its docstring). This closure previously
+    # reimplemented mode-only rendering inline and never referenced
+    # get_pinned_provider at all, so the pin indicator was silently never
+    # rendered even though the pin feature itself worked correctly and
+    # _build_prompt_message was fully implemented and unit-tested. Do not
+    # reintroduce a second implementation here -- call the single composer.
     def get_prompt():
-        if get_active_mode:
-            active_mode = get_active_mode()
-            if active_mode:
-                return HTML(
-                    f"\n<ansicyan>[{active_mode}]</ansicyan><ansigreen><b>></b></ansigreen> "
-                )
-        return HTML("\n<ansigreen><b>></b></ansigreen> ")
+        return _build_prompt_message(get_active_mode, get_pinned_provider)
 
-    return PromptSession(
+    session = PromptSession(
         message=get_prompt,  # Callable for dynamic prompt
         history=history,
         key_bindings=kb,
+        completer=completer,
+        complete_while_typing=False,
+        complete_style=CompleteStyle.COLUMN,
+        reserve_space_for_menu=8,
         multiline=True,  # Enable multi-line display
-        prompt_continuation="  ",  # Two spaces for alignment (cleaner than "... ")
+        # Empty continuation prefix -- NOT "  " or "... ". A non-empty prefix
+        # is prepended to every wrapped/continuation line by prompt_toolkit,
+        # including lines that only *soft-wrapped* because they hit the
+        # terminal width (not just literal Ctrl-J newlines). That prefix is a
+        # real character in the terminal's screen buffer, so selecting and
+        # copying multi-line input picks it up on every wrapped line --
+        # including mid-word wraps -- requiring manual cleanup after paste.
+        prompt_continuation="",
         enable_history_search=True,  # Enables Ctrl-R
+        # Dedicated, non-blocking fd instead of sharing fd 0 -- stops a
+        # competing TTY reader (ssh, digital-twin exec, a nested amplifier
+        # invocation) from freezing this event loop mid-read. Returns None
+        # (prompt_toolkit's own default) whenever a dedicated fd isn't
+        # available; see dedicated_tty_input.py for the full mechanism.
+        input=get_dedicated_tty_input(),
+        # Unlike a bottom toolbar, the inline hint does not require CPR support.
+        rprompt=completion_hint,
     )
+    if completer is not None:
+        # History search disables prompt_toolkit's complete_while_typing; keep
+        # Ctrl-R enabled. Candidate availability is snapshot-only and the
+        # adapter repeats this check when its deferred callback runs.
+        def on_text_insert(buffer: Buffer) -> None:
+            clear_ambiguity_hint()
+            start_slash_completion(buffer)
+
+        session.default_buffer.on_text_insert += on_text_insert
+
+    return session
 
 
+def _with_loop_error_reporting(function):
+    """Keep passive imports lazy and the public wrapper in main's namespace."""
+
+    @wraps(function)
+    async def wrapped(*args, **kwargs):
+        from .loop_errors import report_loop_errors
+
+        return await report_loop_errors(function)(*args, **kwargs)
+
+    return wrapped
+
+
+@_with_loop_error_reporting
 async def interactive_chat(
     config: dict,
     search_paths: list[Path],
@@ -2609,12 +3743,30 @@ async def interactive_chat(
         bundle_name=bundle_name,
         initial_transcript=initial_transcript,
         prepared_bundle=prepared_bundle,
+        # Resolved mode: reaching interactive_chat() IS the resolution -- run.py
+        # dispatches here only after collapsing --mode, prompt presence, and pipe
+        # presence into "chat".
+        invocation_mode="chat",
+        shared_root=True,
     )
 
-    # Create fully initialized session (handles all setup including resume)
-    initialized = await create_initialized_session(session_config, console)
+    # Create fully initialized session (handles all setup including resume).
+    # The Foundation lock is acquired here, before any provider or REPL work.
+    # Render contention as an actionable CLI error rather than letting
+    # asyncio surface a raw traceback.
+    from .shared_root_state import SharedRootSessionBusyError
+
+    try:
+        initialized = await create_initialized_session(session_config, console)
+    except SharedRootSessionBusyError as exc:
+        if not exc.displayed:
+            console.print(f"[red]Error:[/red] {escape_markup(exc)}")
+        raise SystemExit(1) from None
     session = initialized.session
     actual_session_id = initialized.session_id
+    from .session_handoff import CLIHandoff
+
+    handoff = CLIHandoff(initialized, console)
 
     # Create command processor
     command_processor = CommandProcessor(session, bundle_name)
@@ -2629,7 +3781,31 @@ async def interactive_chat(
     # Register incremental save hook for crash recovery between tool calls
     from .incremental_save import register_incremental_save
 
-    register_incremental_save(session, store, actual_session_id, bundle_name, config)
+    register_incremental_save(
+        session,
+        store,
+        actual_session_id,
+        bundle_name,
+        config,
+        root_state=vars(initialized).get("root_state"),
+    )
+
+    # Register /goal auto-continue progress renderer (docs/GOAL_COMMAND.md).
+    # The orchestrator emits orchestrator:goal_progress instead of printing
+    # directly (bare print() from an orchestrator corrupts other hosts'
+    # protocol channels); this hook is the CLI's renderer for it.
+    from .goal_progress_hook import register_goal_progress_hook
+
+    register_goal_progress_hook(session)
+
+    # Register the /goal repeat circuit breaker on the same event stream: a
+    # goal whose evaluator reason repeats verbatim N turns running is producing
+    # no new information and is halted with a NEEDS-MANAGER report rather than
+    # left to spend (measured: 855 turns / $203 and ~887 / ~$184 on two lanes
+    # whose work had already merged). See goal_circuit_breaker.py.
+    from .goal_circuit_breaker import register_goal_circuit_breaker
+
+    register_goal_circuit_breaker(session)
 
     # Show banner only for NEW sessions (resume shows banner via history display in commands/session.py)
     if not session_config.is_resume:
@@ -2645,12 +3821,42 @@ async def interactive_chat(
             )
         )
 
-    # Create prompt session for history and advanced editing
-    prompt_session = _create_prompt_session(
-        get_active_mode=lambda: command_processor.session.coordinator.session_state.get(
-            "active_mode"
+    # Create prompt session for history and advanced editing.
+    #
+    # This is the FIRST place an interactive session touches the terminal, and
+    # on Windows it is where an unusable terminal actually surfaces: building
+    # the prompt_toolkit Application resolves `get_app().output`, which
+    # constructs Win32Output, which raises NoConsoleScreenBufferError whenever
+    # stdout is not a real console (piped, redirected, CI, non-console parent).
+    #
+    # Guarding here rather than only at the REPL loop matters: measured on
+    # Windows, an unguarded `amplifier` with piped stdout died with a raw
+    # prompt_toolkit traceback out of this call, never reaching the loop. Unit
+    # tests miss it because they mock _create_prompt_session.
+    try:
+        slash_completer = SlashCompleter()
+        # Completion data is captured here and refreshed before every normal
+        # prompt.  Keypresses read only this snapshot, never discovery,
+        # configurator, filesystem, network, or mounted providers.
+        slash_completer.refresh(build_completion_snapshot(command_processor))
+        # Resolve the client preference once per interactive session, outside
+        # prompt-toolkit callbacks and the per-prompt refresh loop.
+        auto_popup_enabled = AppSettings().get_slash_popup_enabled()
+        prompt_session = _create_prompt_session(
+            get_active_mode=lambda: (
+                command_processor.session.coordinator.session_state.get("active_mode")
+            ),
+            get_pinned_provider=lambda: _pinned_provider_name(
+                command_processor.session
+            ),
+            completer=slash_completer,
+            auto_popup_enabled=auto_popup_enabled,
         )
-    )
+    except _TERMINAL_UNUSABLE_ERRORS as e:
+        _report_terminal_unusable(e, verbose=verbose)
+        await initialized.cleanup()
+        close_dedicated_tty_input()
+        return
 
     # Helper to extract model name from config
     def _extract_model_name() -> str:
@@ -2666,11 +3872,13 @@ async def interactive_chat(
     # Helper to save session after each turn
     async def _save_session():
         context = session.coordinator.get("context")
+        if handoff.requested.is_set() and (context is None or not hasattr(context, "get_messages")):
+            raise RuntimeError("Cannot save a session without its context")
         if context and hasattr(context, "get_messages"):
             messages = await context.get_messages()
             # Load existing metadata to preserve fields like name, description
             # that may have been set by other hooks (e.g., session-naming)
-            existing_metadata = store.get_metadata(actual_session_id) or {}
+            existing_metadata = store.get_metadata_if_exists(actual_session_id)
             metadata = {
                 **existing_metadata,  # Preserve name, description, etc.
                 "session_id": actual_session_id,
@@ -2683,61 +3891,18 @@ async def interactive_chat(
                 # Store working_dir for session sync between CLI and web
                 "working_dir": str(Path.cwd().resolve()),
             }
-            store.save(actual_session_id, messages, metadata)
+            root_state = vars(initialized).get("root_state")
+            if root_state is not None:
+                root_state.checkpoint(
+                    store, messages, bundle=bundle_name, metadata=metadata
+                )
+            else:
+                store.save(actual_session_id, messages, metadata)
 
     # Helper to detect and repair broken transcripts before each turn
     async def _repair_transcript_if_needed():
-        """Pre-turn transcript repair.
-
-        Detects and fixes orphaned tool calls, ordering violations, and
-        incomplete assistant turns left by interrupted operations (Ctrl+C,
-        SIGKILL, OOM, MCP transport failures).
-
-        Uses the same foundation diagnosis library as resume-time repair
-        (session_runner.py), but operates on live in-memory context messages
-        rather than on-disk transcript files.  Runs once per turn; the scan
-        is a pure in-memory walk (<10 ms for typical sessions).
-        """
-        context = session.coordinator.get("context")
-        if not context or not hasattr(context, "get_messages"):
-            return
-
-        try:
-            messages = await context.get_messages()
-            if not messages:
-                return
-
-            from amplifier_foundation.session import (
-                diagnose_transcript,
-                repair_transcript,
-            )
-
-            diagnosis = diagnose_transcript(messages)
-            if diagnosis["status"] != "broken":
-                return
-
-            failure_modes = diagnosis.get("failure_modes", [])
-            orphan_ids = diagnosis.get("orphaned_tool_ids", [])
-
-            # Repair and update context in-place
-            repaired = repair_transcript(messages, diagnosis)
-            if hasattr(context, "set_messages"):
-                await context.set_messages(repaired)
-
-            # Persist immediately so the fix survives further interruptions
-            await _save_session()
-
-            logger.warning(
-                "Pre-turn transcript repair: %s (orphaned tool calls: %s).",
-                ", ".join(failure_modes),
-                ", ".join(orphan_ids) if orphan_ids else "none",
-            )
-        except ImportError:
-            # Foundation not available (non-standard setup) — skip repair
-            pass
-        except Exception as e:
-            # Repair must never block the session — log and continue
-            logger.debug("Pre-turn transcript repair failed: %s", e)
+        """Repair live history and checkpoint through the interactive save path."""
+        await repair_transcript_if_needed(session, _save_session)
 
     # Helper to execute a prompt with Ctrl+C handling
     async def _execute_with_interrupt(prompt_text: str) -> bool:
@@ -2746,6 +3911,8 @@ async def interactive_chat(
         # ordering violations, or incomplete turns before the next LLM call.
         await _repair_transcript_if_needed()
 
+        if handoff.requested.is_set():
+            return False
         # Reset cancellation state for new execution
         session.coordinator.cancellation.reset()
 
@@ -2785,107 +3952,256 @@ async def interactive_chat(
 
         original_handler = signal.signal(signal.SIGINT, sigint_handler)
 
+        # Mid-turn steering: create the anchored-input manager.
+        # patch_stdout() (below) ensures all Rich console.print calls that
+        # originate from session.execute() or hooks appear ABOVE the pinned
+        # steering prompt rather than corrupting it.
+        from .steering_input import SteeringInputManager
+
+        _stop_event = asyncio.Event()
+        handoff.steering = _stop_event
+        _manager = SteeringInputManager(
+            steer_cap=session.coordinator.get_capability("session.steer"),
+            arbiter=session.coordinator.get_capability("cli.stdin_arbiter"),
+            stop_event=_stop_event,
+            console=console,
+            # Reuse path (docs/designs/steering-input-reuse.md, Fork A,
+            # locked): steered input goes through the SAME
+            # CommandProcessor.process_input + process_runtime_mentions the
+            # REPL uses (see _enqueue), not a second raw-injection path.
+            command_processor=command_processor,
+            session=session,
+        )
+
+        # Register a hook so the badge counter decrements each time the
+        # orchestrator drains one queued steer.  Capture the unregister handle
+        # and release it in the finally below: a fresh SteeringInputManager is
+        # created every turn, so without an explicit unregister the callbacks
+        # (each bound to a now-finished manager) accumulate on the shared hooks
+        # registry across turns.  The unique per-turn name does NOT prevent
+        # that -- it defeats name-based dedup -- the unregister does.  Mirrors
+        # the register/unregister-in-finally pattern in session_spawner.py.
+        _hooks = session.coordinator.get("hooks")
+        _unregister_badge_hook = None
+        if _hooks and hasattr(_hooks, "register"):
+            _unregister_badge_hook = _hooks.register(
+                "orchestrator:steering_injected",
+                _manager.on_steering_injected,
+                priority=500,
+                name=f"_steering_badge_{id(_manager)}",
+            )
+
+        # THROTTLE/COALESCE spike (revertable, display-only): publish this
+        # turn's compose-state so hooks-streaming-ui can coalesce its
+        # streaming Live repaints while the user is composing a mid-turn
+        # steer, instead of fighting the pinned steering prompt for the
+        # terminal. GUARDED for back-compat: an unmodified (or older)
+        # hooks-streaming-ui module won't have registered the
+        # "ui.streaming_hooks" capability (get_capability returns None) or
+        # won't expose set_composing_source on its StreamingUIHooks instance
+        # (hasattr guard) -- either way app-cli runs unaffected.
+        _streaming_hooks_instance = session.coordinator.get_capability(
+            "ui.streaming_hooks"
+        )
+        if _streaming_hooks_instance is not None and hasattr(
+            _streaming_hooks_instance, "set_composing_source"
+        ):
+            _streaming_hooks_instance.set_composing_source(_manager.is_composing)
+
         try:
-            execute_task = asyncio.create_task(session.execute(prompt_text))
+            # patch_stdout() must wrap the ENTIRE turn so that any Rich writes
+            # (from session.execute(), hooks, etc.) flow through the proxy and
+            # appear above the pinned steering prompt rather than overwriting it.
+            # Rich's Console.file property reads sys.stdout dynamically at write
+            # time (self._file is None by default), so the patched proxy is
+            # picked up automatically — no changes to console.py are needed.
+            #
+            # raw=True is REQUIRED: prompt_toolkit's StdoutProxy defaults to
+            # raw=False, which routes writes through Vt100_Output.write() ->
+            # data.replace("\x1b", "?"), stripping every ESC byte. Rich emits
+            # ANSI (colors, cursor control); without raw=True those escapes are
+            # mangled into literal "?[2m" text and rules/markdown smear across
+            # the pinned prompt. raw=True uses write_raw() and passes ANSI
+            # through intact (run_in_terminal still owns prompt erase/restore).
+            #
+            # patch_stdout (imported above as `.stdout_offload.patch_stdout_offloaded`)
+            # is a thread-offloaded drop-in for prompt_toolkit's own patch_stdout():
+            # the stock StdoutProxy hardcodes run_in_terminal(..., in_executor=False),
+            # so a big buffered write against a backpressured pty (busy/backgrounded
+            # tmux pane) blocks the OS write SYNCHRONOUSLY on the asyncio event-loop
+            # thread and wedges the entire loop solid -- including any in-process
+            # delegated sub-agents sharing this stdout (session_spawner.py). See
+            # stdout_offload.py for the full mechanism and a real-pty regression test.
+            with patch_stdout(raw=True):
+                _reader_task = asyncio.create_task(_manager.run())
 
-            # Poll task while checking for cancellation
-            while not execute_task.done():
-                # Check for immediate cancellation - cancel the task
-                if session.coordinator.cancellation.is_immediate:
-                    execute_task.cancel()
-                    break
-                await asyncio.sleep(0.05)
+                try:
+                    execute_task = asyncio.create_task(session.execute(prompt_text))
 
-            try:
-                response = await execute_task
+                    # Poll task while checking for cancellation
+                    while not execute_task.done():
+                        # Check for immediate cancellation - cancel the task
+                        if session.coordinator.cancellation.is_immediate:
+                            execute_task.cancel()
+                            break
+                        await asyncio.sleep(0.05)
 
-                # Get hooks early for observability around render + prompt:complete + store
-                hooks = session.coordinator.get("hooks")
+                    try:
+                        response = await execute_task
 
-                # --- cleanup:render_begin ---
-                if hooks:
-                    await hooks.emit(
-                        CLEANUP_RENDER_BEGIN, {"session_id": actual_session_id}
-                    )
-                from .ui import render_message
-                # The streaming-UI hook no longer paints the final response;
-                # app-cli is the sole owner of the final render in all cases
-                # (fixes #256 double-render).
-                render_message(
-                    {"role": "assistant", "content": response},
-                    console,
-                    show_label=True,
-                )
+                        # Get hooks early for observability around render + prompt:complete + store
+                        hooks = session.coordinator.get("hooks")
 
-                # --- cleanup:render_end ---
-                if hooks:
-                    await hooks.emit(
-                        CLEANUP_RENDER_END, {"session_id": actual_session_id}
-                    )
+                        # --- cleanup:render_begin ---
+                        if hooks:
+                            await hooks.emit(
+                                CLEANUP_RENDER_BEGIN, {"session_id": actual_session_id}
+                            )
+                        from .ui import render_message
 
-                # Emit prompt:complete event
-                if hooks:
-                    from amplifier_core.events import PROMPT_COMPLETE
+                        # The streaming-UI hook no longer paints the final response;
+                        # app-cli is the sole owner of the final render in all cases
+                        # (fixes #256 double-render).
+                        render_message(
+                            {"role": "assistant", "content": response},
+                            console,
+                            show_label=True,
+                        )
 
-                    await hooks.emit(
-                        PROMPT_COMPLETE,
-                        {
-                            "prompt": prompt_text,
-                            "response": response,
-                            "session_id": actual_session_id,
-                        },
-                    )
+                        # --- cleanup:render_end ---
+                        if hooks:
+                            await hooks.emit(
+                                CLEANUP_RENDER_END, {"session_id": actual_session_id}
+                            )
 
-                # --- cleanup:store_begin ---
-                if hooks:
-                    await hooks.emit(
-                        CLEANUP_STORE_BEGIN, {"session_id": actual_session_id}
-                    )
+                        # Emit prompt:complete event
+                        if hooks:
+                            from amplifier_core.events import PROMPT_COMPLETE
 
-                # Save session after execution (even if cancelled - preserves state)
-                await _save_session()
+                            await hooks.emit(
+                                PROMPT_COMPLETE,
+                                {
+                                    "prompt": prompt_text,
+                                    "response": response,
+                                    "session_id": actual_session_id,
+                                },
+                            )
 
-                # --- cleanup:store_end ---
-                if hooks:
-                    await hooks.emit(
-                        CLEANUP_STORE_END, {"session_id": actual_session_id}
-                    )
+                        # --- cleanup:store_begin ---
+                        if hooks:
+                            await hooks.emit(
+                                CLEANUP_STORE_BEGIN, {"session_id": actual_session_id}
+                            )
 
-                # Return based on cancellation status
-                if session.coordinator.cancellation.is_cancelled:
-                    console.print("\n[yellow]Cancelled[/yellow]")
-                    return False
-                return True
+                        # Save session after execution (even if cancelled - preserves state)
+                        await _save_session()
 
-            except asyncio.CancelledError:
-                # Immediate cancellation - task was force-cancelled
-                console.print("\n[yellow]Cancelled[/yellow]")
-                # Still save session to preserve any partial progress
-                await _save_session()
-                return False
+                        # --- cleanup:store_end ---
+                        if hooks:
+                            await hooks.emit(
+                                CLEANUP_STORE_END, {"session_id": actual_session_id}
+                            )
+
+                        # Return based on cancellation status
+                        if session.coordinator.cancellation.is_cancelled:
+                            console.print("\n[yellow]Cancelled[/yellow]")
+                            return False
+                        return True
+
+                    except asyncio.CancelledError:
+                        # Immediate cancellation - task was force-cancelled
+                        console.print("\n[yellow]Cancelled[/yellow]")
+                        # Still save session to preserve any partial progress
+                        await _save_session()
+                        return False
+
+                finally:
+                    # Teardown the steering reader inside the patch_stdout()
+                    # context: signal it to stop, then wait for it to finish so
+                    # it cannot consume the next REPL prompt's input.
+                    _stop_event.set()
+                    handoff.steering = None
+                    _reader_task.cancel()
+                    try:
+                        await _reader_task
+                    except asyncio.CancelledError:
+                        pass
 
         finally:
             signal.signal(signal.SIGINT, original_handler)
             # Don't reset cancellation here - session.py handles status
+            # Unregister this turn's badge hook so callbacks bound to this
+            # finished per-turn manager don't accumulate on the shared hooks
+            # registry across turns.
+            if _unregister_badge_hook is not None:
+                _unregister_badge_hook()
+            # THROTTLE/COALESCE spike: clear the compose-state callback so a
+            # stale bound method from this (finished) manager can never be
+            # queried by a future turn's streaming-ui hooks instance.
+            if _streaming_hooks_instance is not None and hasattr(
+                _streaming_hooks_instance, "set_composing_source"
+            ):
+                _streaming_hooks_instance.set_composing_source(None)
 
-    # Execute initial prompt if provided
-    if initial_prompt:
-        console.print(
-            f"\n[bold cyan]>[/bold cyan] {initial_prompt[:100]}{'...' if len(initial_prompt) > 100 else ''}"
-        )
-        console.print("\n[dim]Processing... (Ctrl+C to cancel)[/dim]")
-
-        # Process runtime @mentions in initial prompt
-        initial_prompt = await _process_runtime_mentions(session, initial_prompt)
-        await _execute_with_interrupt(initial_prompt)
-
-    # === REPL LOOP ===
+    # === REPL LOOP (and everything that must run under its cleanup) ===
+    #
+    # The try/finally starts HERE rather than at the loop, so the terminal
+    # check and the initial-prompt turn are both covered by the finally's
+    # teardown. An early `return` from inside a try still runs the finally,
+    # so bailing on an unusable terminal still awaits initialized.cleanup()
+    # and closes the dedicated tty fd -- leaking those was a real bug caught
+    # by test_interactive_chat_teardown_does_not_raise_when_fd_never_opened.
     try:
-        while True:
+        await handoff.start()
+        # An interactive session needs a terminal prompt_toolkit can actually
+        # drive. Check ONCE, here, before any turn runs -- both the initial-prompt
+        # path below and the REPL loop wrap their work in `patch_stdout()`, and on
+        # Windows without a real console that raises NoConsoleScreenBufferError
+        # from Win32Output. Checking up front means one clear message instead of
+        # the same failure surfacing differently from two call sites.
+        if _TERMINAL_UNUSABLE_ERRORS:
             try:
-                # Get user input with history, editing, and paste support
                 with patch_stdout():
-                    user_input = await prompt_session.prompt_async()
+                    pass
+            except _TERMINAL_UNUSABLE_ERRORS as e:
+                _report_terminal_unusable(e, verbose=verbose)
+                # No explicit teardown here: this `return` is inside the try,
+                # so the finally below runs and does the whole teardown --
+                # cleanup(), close_dedicated_tty_input(), the hook emits.
+                # Calling close_dedicated_tty_input() here as well double-fired
+                # it, which the teardown tests correctly caught.
+                return
+
+        # Execute initial prompt if provided
+        if initial_prompt:
+            console.print(
+                f"\n[bold cyan]>[/bold cyan] {initial_prompt[:100]}{'...' if len(initial_prompt) > 100 else ''}"
+            )
+            console.print("\n[dim]Processing... (Ctrl+C to cancel)[/dim]")
+
+            # Process runtime @mentions in initial prompt
+            initial_prompt = await process_runtime_mentions(session, initial_prompt)
+            # NOTE: the /goal auto-continue loop lives in the orchestrator
+            # (loop-streaming's execute()), so the REPL calls the plain
+            # `_execute_with_interrupt` here -- the orchestrator drives
+            # auto-continuation internally via session_state["goal"]. See
+            # docs/GOAL_COMMAND.md.
+            await _execute_with_interrupt(initial_prompt)
+
+        while not handoff.requested.is_set():
+            try:
+                slash_completer.refresh(build_completion_snapshot(command_processor))
+                # Get user input with history, editing, and paste support.
+                # patch_stdout here is the thread-offloaded
+                # patch_stdout_offloaded (see stdout_offload.py) -- same
+                # freeze risk applies to any background Rich writes that
+                # land while the user is composing input.
+                with patch_stdout():
+                    user_input = await handoff.prompt(
+                        partial(
+                            prompt_session.prompt_async, set_exception_handler=False
+                        )
+                    )
 
                 if user_input.lower() in ["exit", "quit"]:
                     break
@@ -2894,13 +4210,21 @@ async def interactive_chat(
                     # Process input for commands
                     action, data = command_processor.process_input(user_input)
 
+                    if action == "exit":
+                        if data["args"].strip():
+                            console.print(f"[cyan]Usage: {data['command']}[/cyan]")
+                            continue
+                        break
+
                     if action == "prompt":
                         console.print("\n[dim]Processing... (Ctrl+C to cancel)[/dim]")
 
                         # Process runtime @mentions in user input
-                        _expanded_text = await _process_runtime_mentions(
+                        _expanded_text = await process_runtime_mentions(
                             session, data["text"]
                         )
+                        # SPIKE: goal auto-continue now lives in the orchestrator;
+                        # see the note at the initial_prompt call site above.
                         await _execute_with_interrupt(_expanded_text)
 
                     else:
@@ -2915,7 +4239,9 @@ async def interactive_chat(
                                 console.print(
                                     "\n[dim]Processing... (Ctrl+C to cancel)[/dim]"
                                 )
-                                text = await _process_runtime_mentions(session, text)
+                                text = await process_runtime_mentions(session, text)
+                                # SPIKE: goal auto-continue now lives in the
+                                # orchestrator; see the note above.
                                 await _execute_with_interrupt(text)
                             else:
                                 console.print(f"[cyan]{text}[/cyan]")
@@ -2932,9 +4258,11 @@ async def interactive_chat(
                             console.print(
                                 "\n[dim]Processing... (Ctrl+C to cancel)[/dim]"
                             )
-                            trailing_prompt = await _process_runtime_mentions(
+                            trailing_prompt = await process_runtime_mentions(
                                 session, trailing_prompt
                             )
+                            # SPIKE: goal auto-continue now lives in the
+                            # orchestrator; see the note above.
                             await _execute_with_interrupt(trailing_prompt)
 
             except EOFError:
@@ -2945,7 +4273,18 @@ async def interactive_chat(
             except KeyboardInterrupt:
                 # Ctrl-C at prompt - confirm exit to prevent accidental exits when spamming Ctrl-C
                 console.print()  # New line for cleaner output
-                if click.confirm("Exit Amplifier?", default=False):
+                # click.confirm() performs a synchronous, canonical-mode
+                # blocking stdin read (input()) with no executor offload.
+                # Calling it directly here would block the ENTIRE asyncio
+                # event loop thread (this coroutine runs on the main
+                # thread) until Enter is pressed -- freezing any other
+                # in-flight async work. Offload to a worker thread,
+                # mirroring the existing correct pattern in
+                # approval_provider.py's _get_user_input() and
+                # ui/approval.py's request_approval().
+                if await asyncio.to_thread(
+                    click.confirm, "Exit Amplifier?", default=False
+                ):
                     console.print("[dim]Exiting...[/dim]")
                     break
                 # Otherwise continue in the REPL
@@ -2958,6 +4297,44 @@ async def interactive_chat(
 
             except LLMError as e:
                 display_llm_error(console, e, verbose=verbose)
+
+            except _TERMINAL_UNUSABLE_ERRORS as e:
+                # MUST precede the catch-all below, and MUST break.
+                #
+                # On Windows with stdout not attached to a real console (piped,
+                # redirected, CI, a non-console parent), prompt_toolkit's
+                # Win32Output raises NoConsoleScreenBufferError. Critically it
+                # raises on ENTRY to `with patch_stdout():` -- before
+                # `await prompt_session.prompt_async()` -- so this loop
+                # iteration contains NO await point at all.
+                #
+                # Falling into the generic handler below therefore produced an
+                # infinite BUSY loop: raise, print, loop, raise... measured at
+                # 88% CPU on ALIENWARE-R13. And because the coroutine never
+                # yields, asyncio cannot interrupt it -- an
+                # `asyncio.wait_for(..., timeout=10)` around the whole call
+                # never fired. Not cancellable, not timeout-able; only SIGKILL
+                # ends it.
+                #
+                # A terminal that is not a console will not become one by
+                # trying again, so this is fatal to the REPL by definition.
+                # Fail loud and leave, rather than spin in a lesser state.
+                console.print(
+                    f"[red]Cannot run an interactive session:[/red] {escape_markup(e)}"
+                )
+                console.print(
+                    "[yellow]The terminal has no console screen buffer. This "
+                    "happens when output is piped or redirected, or when "
+                    "running without a real console.[/yellow]"
+                )
+                console.print(
+                    "Run interactively in a real terminal (Windows Terminal, "
+                    "conhost, or cmd.exe), or use a non-interactive command "
+                    "such as [cyan]amplifier run[/cyan]."
+                )
+                if verbose:
+                    console.print_exception()
+                break
 
             except Exception as e:
                 console.print(f"[red]Error:[/red] {escape_markup(e)}")
@@ -2972,10 +4349,19 @@ async def interactive_chat(
 
         # session:end is emitted by session.cleanup() (the canonical kernel path).
         # Do NOT emit it here — that would duplicate the event.
-        await initialized.cleanup()
-        # --- cleanup:finally_end (after cleanup so its duration is visible) ---
-        if hooks:
-            await hooks.emit(CLEANUP_FINALLY_END, {"session_id": actual_session_id})
+        async def after_cleanup():
+            if hooks:
+                await hooks.emit(CLEANUP_FINALLY_END, {"session_id": actual_session_id})
+
+        try:
+            await handoff.finish(_save_session, after_cleanup)
+        finally:
+            close_dedicated_tty_input()
+        # Close the dedicated terminal-input fd (see dedicated_tty_input.py) --
+        # this is the REPL path that actually opens it (via
+        # _create_prompt_session() and each turn's SteeringInputManager
+        # prompt), so it must be the path that closes it too. Idempotent and
+        # safe even if the fd was never opened.
         console.print(
             "\n[yellow]Session exited - resume anytime with these commands:[/yellow]"
         )
@@ -2984,6 +4370,38 @@ async def interactive_chat(
             f"  [cyan]amplifier session resume {actual_session_id[:8]}[/cyan]  # jump directly to this session"
         )
         console.print()
+
+
+def _configured_model_for_reporting(session: Any) -> tuple[str, str]:
+    """Display-only configured conversation model, not proof of actual routing.
+
+    Honor the conversation pin and streaming-loop priority ordering, retaining
+    insertion order for ties. Never borrow a model from an unselected mount.
+    """
+    try:
+        providers = session.coordinator.get("providers") or {}
+        if not providers:
+            return "unknown", "unknown"
+        pinned = _pinned_provider_name(session)
+        if pinned is not None:
+            name = pinned
+            provider = providers.get(name)
+            if provider is None:
+                return "unknown", "unknown"
+        else:
+            name, provider = min(
+                providers.items(),
+                key=lambda item: CommandProcessor._provider_priority_for_display(item[1]),
+            )
+        model = CommandProcessor._provider_model_for_display(provider)
+        if not model:
+            model = getattr(provider, "model", None) or getattr(provider, "default_model", None)
+        if not isinstance(model, str) or not model.strip():
+            return "unknown", "unknown"
+        return f"{name}/{model}", "configured_default"
+    except Exception:
+        # Reporting must not turn a successful response into a failed session.
+        return "unknown", "unknown"
 
 
 async def execute_single(
@@ -3020,7 +4438,7 @@ async def execute_single(
     # In JSON mode, redirect all output to stderr so only JSON goes to stdout
     if output_format in ["json", "json-trace"]:
         original_stdout = sys.stdout
-        original_console_file = console.file
+        original_console_file = console._file
         sys.stdout = sys.stderr
         console.file = sys.stderr
     else:
@@ -3047,14 +4465,88 @@ async def execute_single(
         initial_transcript=initial_transcript,
         prepared_bundle=prepared_bundle,
         output_format=output_format,
+        # Resolved mode: reaching execute_single() IS the resolution -- run.py
+        # dispatches here for an explicit --mode single, and for a prompt or a
+        # pipe arriving with no --mode at all.
+        invocation_mode="single",
+        shared_root=True,
     )
 
-    # Create fully initialized session (handles all setup including resume)
-    initialized = await create_initialized_session(session_config, console)
-    session = initialized.session
-    actual_session_id = initialized.session_id
+    # Session startup is outside the execution try/finally, so contention
+    # needs its own boundary.  JSON diagnostics stay on stderr while stdout
+    # receives exactly one parseable error object.
+    from .shared_root_state import SharedRootSessionBusyError
 
     try:
+        initialized = await create_initialized_session(session_config, console)
+    except SharedRootSessionBusyError as exc:
+        if output_format in ["json", "json-trace"] and original_stdout is not None:
+            sys.stdout = original_stdout
+            print(
+                json.dumps(
+                    {
+                        "status": "error",
+                        "error": str(exc),
+                        "error_type": type(exc).__name__,
+                        "session_id": session_id,
+                        "timestamp": datetime.now(UTC).isoformat(),
+                    },
+                    indent=2,
+                )
+            )
+            sys.stdout.flush()
+            print(str(exc), file=sys.stderr)
+            console.file = original_console_file
+        else:
+            console.print(f"[red]Error:[/red] {escape_markup(exc)}")
+        raise SystemExit(1) from None
+    session = initialized.session
+    actual_session_id = initialized.session_id
+    from .session_handoff import CLIHandoff
+
+    handoff = CLIHandoff(initialized, console)
+
+    # Preserve failed turns before cleanup, without retrying a failed save.
+    execution_started = False
+    session_save_attempted = False
+
+    model_name, model_source = "unknown", "unknown"
+
+    async def _persist_session() -> int:
+        """Write transcript + metadata. Returns the message count saved (0 = nothing)."""
+        nonlocal session_save_attempted
+        session_save_attempted = True
+        context = session.coordinator.get("context")
+        messages = await context.get_messages() if context else []
+        if not messages:
+            return 0
+        store = SessionStore()
+        # Load existing metadata to preserve fields like name, description
+        # that may have been set by other hooks (e.g., session-naming)
+        existing_metadata = store.get_metadata_if_exists(actual_session_id)
+        metadata = {
+            **existing_metadata,  # Preserve name, description, etc.
+            "session_id": actual_session_id,
+            "created": existing_metadata.get("created", datetime.now(UTC).isoformat()),
+            "bundle": bundle_name,
+            "model": model_name,
+            "model_source": model_source,
+            "turn_count": len([m for m in messages if m.get("role") == "user"]),
+            # Store working_dir for session sync between CLI and web
+            "working_dir": str(Path.cwd().resolve()),
+        }
+        root_state = vars(initialized).get("root_state")
+        if root_state is not None:
+            root_state.checkpoint(store, messages, bundle=bundle_name, metadata=metadata)
+        else:
+            store.save(actual_session_id, messages, metadata)
+        return len(messages)
+
+    try:
+        # Freeze the configured label under the cleanup boundary, before any
+        # execution hooks. It is not observed provider-side call telemetry.
+        model_name, model_source = _configured_model_for_reporting(session)
+        await handoff.start()
         # Register trace collector hooks if in json-trace mode
         if trace_collector:
             hooks = session.coordinator.get("hooks")
@@ -3072,25 +4564,163 @@ async def execute_single(
                     name="trace_collector_post",
                 )
 
-        # Process runtime @mentions in user input
-        prompt = await _process_runtime_mentions(session, prompt)
+        # Register /goal auto-continue progress renderer (docs/GOAL_COMMAND.md).
+        # Headless mode has no rich console driving stdout from inside the
+        # orchestrator, so the orchestrator emits orchestrator:goal_progress
+        # instead of printing directly; this hook renders it here. Registered
+        # unconditionally (not gated on trace_collector/output_format) since
+        # goal output must work regardless of output format.
+        from .goal_progress_hook import register_goal_progress_hook
+
+        register_goal_progress_hook(session)
+
+        # Repeat circuit breaker (goal_circuit_breaker.py). Headless is where
+        # this matters most: an unattended lane has nobody watching the
+        # progress lines scroll past, which is exactly how one repeated
+        # message reached 855 turns / $203.
+        from .goal_circuit_breaker import register_goal_circuit_breaker
+
+        register_goal_circuit_breaker(session)
+
+        # === /goal support in headless mode (see docs/GOAL_COMMAND.md) ===
+        # The auto-continue loop itself now lives in the orchestrator (see
+        # loop-streaming's execute()), so headless mode only needs to set
+        # session_state["goal"] before the single session.execute() call --
+        # the orchestrator does the rest, including printing progress via
+        # plain print() (this process has no rich console driving stdout
+        # from inside the orchestrator).
+        #
+        # This detection MUST run on the RAW prompt, BEFORE the general
+        # @mention expansion below -- expansion prepends a <context_file
+        # ...> block ahead of the text, which would make the
+        # startswith("/goal ") check always fail for a /goal prompt that
+        # also contains an @mention (the prompt would no longer start with
+        # "/goal " once expanded).
+        goal_prompt_handled = False
+        if prompt.strip().lower().startswith("/goal "):
+            goal_args = prompt.strip()[len("/goal ") :].strip()
+            if goal_args:
+                # Same shared parser as the interactive /goal handler --
+                # identical flag syntax, identical fail-loud behavior on a
+                # bad value, identical (unlimited) default. Never silently
+                # falls back to unlimited on a bad value -- it fails loud
+                # instead, since that path is a real error.
+                try:
+                    goal_cap, goal_condition = _parse_goal_max_turns(goal_args)
+                except ValueError as e:
+                    if output_format in ["json", "json-trace"]:
+                        if original_stdout is not None:
+                            sys.stdout = original_stdout
+                        error_output = {
+                            "status": "error",
+                            "error": str(e),
+                            "error_type": "GoalArgumentError",
+                            "session_id": session.session_id,
+                            "timestamp": datetime.now(UTC).isoformat(),
+                        }
+                        print(json.dumps(error_output, indent=2))
+                    else:
+                        console.print(f"[red]Goal not set:[/red] {e}")
+                    sys.exit(1)
+
+                if not goal_condition:
+                    msg = (
+                        f"Goal not set: missing condition text after "
+                        f"{_GOAL_MAX_TURNS_FLAG} N. Usage: /goal "
+                        f"[{_GOAL_MAX_TURNS_FLAG} N] <condition>"
+                    )
+                    if output_format in ["json", "json-trace"]:
+                        if original_stdout is not None:
+                            sys.stdout = original_stdout
+                        error_output = {
+                            "status": "error",
+                            "error": msg,
+                            "error_type": "GoalArgumentError",
+                            "session_id": session.session_id,
+                            "timestamp": datetime.now(UTC).isoformat(),
+                        }
+                        print(json.dumps(error_output, indent=2))
+                    else:
+                        console.print(f"[red]{msg}[/red]")
+                    sys.exit(1)
+
+                # Expand @mentions in the condition once, here, at set time
+                # -- snapshot semantics (see docs/GOAL_COMMAND.md). The
+                # condition is re-sent to the evaluator model every turn;
+                # without this it would see the literal "@file" token
+                # forever instead of the file's content.
+                goal_condition = await process_runtime_mentions(session, goal_condition)
+
+                session.coordinator.session_state["goal"] = {
+                    "condition": goal_condition,
+                    "turns_used": 0,
+                    "last_reason": None,
+                    "cap": goal_cap,
+                    "reasons": [],
+                    "continuations": 0,
+                    "no_tool_turns": 0,
+                    "escalated": False,
+                }
+                cap_suffix = (
+                    f" (max {goal_cap} turns)" if goal_cap else " (unlimited turns)"
+                )
+                # Don't echo the condition back -- the user just typed it and
+                # can already see it (mirrors the interactive _handle_goal
+                # confirmation, so both paths stay consistent -- see
+                # docs/GOAL_COMMAND.md).
+                console.print(f"Goal set{cap_suffix}.")
+                prompt = goal_condition
+                goal_prompt_handled = True
+
+        if not goal_prompt_handled:
+            # Process runtime @mentions in user input
+            prompt = await process_runtime_mentions(session, prompt)
 
         if verbose:
             console.print(f"[dim]Executing: {prompt}[/dim]")
 
-        response = await session.execute(prompt)
+        # SIGINT cancellation (docs/GOAL_COMMAND.md -- Ctrl-C mid-goal):
+        # headless had NO SIGINT handler on this path at all, so Ctrl-C just killed the
+        # process instead of setting coordinator.cancellation, which the
+        # orchestrator's goal loop already checks every turn (see
+        # loop-goal's execute(), `coordinator.cancellation.is_cancelled`).
+        # Mirrors the interactive pattern in `_execute_with_interrupt`'s
+        # sigint_handler (~:2875) and its signal.signal install/restore
+        # (~:2909 install, ~:3085 restore) -- that function itself is left
+        # untouched; this is a second, independent install for the headless
+        # single-shot path, which has no per-turn wrapper to piggyback on.
+        session.coordinator.cancellation.reset()
+        if handoff.requested.is_set():
+            return
+
+        def _goal_sigint_handler(signum, frame):
+            """First Ctrl-C: graceful (stop after current turn). Second: immediate."""
+            cancellation = session.coordinator.cancellation
+            if cancellation.is_cancelled:
+                cancellation.request_immediate()
+                console.print("\n[bold red]Cancelling immediately...[/bold red]")
+            else:
+                cancellation.request_graceful()
+                console.print(
+                    "\n[yellow]Stopping goal run after the current turn... "
+                    "(Ctrl+C again to force)[/yellow]"
+                )
+
+        _original_sigint_handler = signal.signal(signal.SIGINT, _goal_sigint_handler)
+        try:
+            await repair_transcript_if_needed(session, _persist_session)
+            if handoff.requested.is_set():
+                return
+            # A successful repair checkpoint must not suppress saving messages
+            # added by a subsequent failed turn. Failed repair saves never get here.
+            session_save_attempted = False
+            execution_started = True
+            response = await session.execute(prompt)
+        finally:
+            signal.signal(signal.SIGINT, _original_sigint_handler)
 
         # Get metadata for output
         actual_session_id = session.session_id
-        providers = session.coordinator.get("providers") or {}
-        model_name = "unknown"
-        for prov_name, prov in providers.items():
-            if hasattr(prov, "model"):
-                model_name = f"{prov_name}/{prov.model}"
-                break
-            if hasattr(prov, "default_model"):
-                model_name = f"{prov_name}/{prov.default_model}"
-                break
 
         # Emit prompt:complete (canonical kernel event) BEFORE formatting output
         # This ensures hook output goes to stderr in JSON mode
@@ -3120,6 +4750,7 @@ async def execute_single(
                 "session_id": actual_session_id,
                 "bundle": bundle_name,
                 "model": model_name,
+                "model_source": model_source,
                 "timestamp": datetime.now(UTC).isoformat(),
             }
             # Add trace data if collecting
@@ -3141,38 +4772,20 @@ async def execute_single(
             await hooks.emit(CLEANUP_STORE_BEGIN, {"session_id": actual_session_id})
 
         # Always save session (for debugging/archival)
-        context = session.coordinator.get("context")
-        messages = await context.get_messages() if context else []
-        if messages:
-            store = SessionStore()
-            # Load existing metadata to preserve fields like name, description
-            # that may have been set by other hooks (e.g., session-naming)
-            existing_metadata = store.get_metadata(actual_session_id) or {}
-            metadata = {
-                **existing_metadata,  # Preserve name, description, etc.
-                "session_id": actual_session_id,
-                "created": existing_metadata.get(
-                    "created", datetime.now(UTC).isoformat()
-                ),
-                "bundle": bundle_name,
-                "model": model_name,
-                "turn_count": len([m for m in messages if m.get("role") == "user"]),
-                # Store working_dir for session sync between CLI and web
-                "working_dir": str(Path.cwd().resolve()),
-            }
-            store.save(actual_session_id, messages, metadata)
-            if verbose and output_format == "text":
-                console.print(f"[dim]Session {actual_session_id[:8]}... saved[/dim]")
+        saved_count = await _persist_session()
+        if saved_count and verbose and output_format == "text":
+            console.print(f"[dim]Session {actual_session_id[:8]}... saved[/dim]")
 
         # --- cleanup:store_end ---
         if hooks:
             await hooks.emit(
                 CLEANUP_STORE_END,
-                {"session_id": actual_session_id, "message_count": len(messages)},
+                {"session_id": actual_session_id, "message_count": saved_count},
             )
 
     except ModuleValidationError as e:
         if output_format in ["json", "json-trace"]:
+            json_output_data = None
             # Restore stdout before writing error JSON
             if original_stdout is not None:
                 sys.stdout = original_stdout
@@ -3193,6 +4806,7 @@ async def execute_single(
 
     except LLMError as e:
         if output_format in ["json", "json-trace"]:
+            json_output_data = None
             if original_stdout is not None:
                 sys.stdout = original_stdout
             error_output = {
@@ -3209,6 +4823,7 @@ async def execute_single(
 
     except Exception as e:
         if output_format in ["json", "json-trace"]:
+            json_output_data = None
             # Restore stdout before writing error JSON
             if original_stdout is not None:
                 sys.stdout = original_stdout
@@ -3231,14 +4846,48 @@ async def execute_single(
 
     finally:
         hooks = session.coordinator.get("hooks")
+        if execution_started and not session_save_attempted:
+            # Do not gate this recovery write on observability hooks: a hook
+            # failure must not prevent saving the turn before cleanup.
+            try:
+                await _persist_session()
+            except Exception as save_exc:  # noqa: BLE001 -- preserve the execution error
+                logger.warning(
+                    "Session %s: transcript save after failed turn did not complete: %s",
+                    actual_session_id[:8],
+                    save_exc,
+                )
         if hooks:
             await hooks.emit(CLEANUP_FINALLY_BEGIN, {"session_id": actual_session_id})
         # session:end is emitted by session.cleanup() (the canonical kernel path).
         # Do NOT emit it explicitly here — that would duplicate the event.
-        await initialized.cleanup()
-        # --- cleanup:finally_end (after cleanup so its duration is visible) ---
-        if hooks:
-            await hooks.emit(CLEANUP_FINALLY_END, {"session_id": actual_session_id})
+        async def save_for_handoff():
+            if not handoff.requested.is_set() or handoff.root is None:
+                return
+            context = session.coordinator.get("context")
+            if context is None:
+                raise RuntimeError("Cannot save a session without its context")
+            messages = await context.get_messages()
+            store = SessionStore()
+            metadata = {
+                **store.get_metadata_if_exists(actual_session_id),
+                "session_id": actual_session_id,
+                "bundle": bundle_name,
+                "working_dir": str(Path.cwd().resolve()),
+            }
+            handoff.root.checkpoint(store, messages, bundle=bundle_name, metadata=metadata)
+
+        async def after_cleanup():
+            if hooks:
+                await hooks.emit(CLEANUP_FINALLY_END, {"session_id": actual_session_id})
+
+        try:
+            await handoff.finish(save_for_handoff, after_cleanup)
+        finally:
+            close_dedicated_tty_input()
+        # Close the dedicated terminal-input fd (see dedicated_tty_input.py)
+        # opened for this session's PromptSessions -- no fd leak past this
+        # session's teardown.
         # Allow async tasks to complete before output
         if output_format in ["json", "json-trace"]:
             await asyncio.sleep(0.1)  # Brief pause for any deferred hook output
@@ -3251,52 +4900,288 @@ async def execute_single(
             sys.stdout.flush()
         elif original_stdout is not None:
             sys.stdout = original_stdout
-        if original_console_file is not None:
+        if original_stdout is not None:
             console.file = original_console_file
 
 
-# Register standalone commands
-cli.add_command(agents_group)
-cli.add_command(allowed_dirs_group)
-cli.add_command(denied_dirs_group)
-cli.add_command(bundle_group)
-cli.add_command(init_cmd)
-cli.add_command(module_group)
-cli.add_command(notify_group)
-cli.add_command(provider_group)
-cli.add_command(routing_group)
-cli.add_command(source_group)
-cli.add_command(tool_group)
-cli.add_command(update_cmd)
-cli.add_command(version_cmd)
-cli.add_command(reset_cmd)
+def _initialize_cli() -> None:
+    """Build the ordinary CLI once, in this module's original global namespace.
+
+    Legacy doctor imports defer this work, but explicit public ``cli`` access
+    must still return the real decorated group, regardless of process argv.
+    """
+    global _cli_ready, _cli_initializing, cli, _run_command
+    global click, AmplifierGroup, AmplifierSession, ModuleValidationError, LLMError
+    global sanitize_message, PromptSession, Buffer, CompleteEvent, has_completions
+    global HTML, FileHistory, InMemoryHistory, KeyBindings, CompleteStyle, Panel
+    global NoConsoleScreenBufferError, _TERMINAL_UNUSABLE_ERRORS, get_amplifier_home
+    global agents_group, allowed_dirs_group, bundle_group, denied_dirs_group
+    global check_first_run, init_cmd, prompt_first_run_init, module_group, notify_group
+    global provider_group, reset_cmd, routing_group, register_run_command
+    global register_session_commands, source_group, tool_group, update_cmd, version_cmd
+    global Markdown, console, close_dedicated_tty_input, get_dedicated_tty_input
+    global get_effective_config_summary, KeyManager, AppSettings
+    global _PROVIDER_DIAGNOSTIC_TIMEOUT_S, format_model_line, invoke_list_models
+    global test_provider_connectivity, SessionConfig, create_initialized_session
+    global repair_transcript_if_needed, SessionStore, patch_stdout, DashboardRenderer
+    global _dr_redact_value, display_llm_error, display_validation_error, ItemRenderer
+    global LLMErrorLogFilter, Candidate, SlashCompleter, build_completion_snapshot
+    global longest_common_prefix, resolve_view, escape_markup
+    global _completion_can_safely_modify, _completion_detect_shell, _completion_config_file
+    global _install_completion, is_click_completion_instruction, _completion_is_installed
+    global manual_installation_instruction, get_core_version, get_version
+    global logger, _llm_error_filter
+
+    with _cli_lock:
+        if _cli_ready:
+            return
+        if _cli_initializing:
+            raise RuntimeError("CLI initialization is already in progress")
+        _cli_initializing = True
+        try:
+            from . import _ensure_tls_shim
+
+            _ensure_tls_shim()
+            import click
+
+            from amplifier_app_cli.utils.help_formatter import AmplifierGroup
+            from amplifier_core import (
+                AmplifierSession,
+                ModuleValidationError,  # pyright: ignore[reportAttributeAccessIssue]
+            )
+            from amplifier_core.llm_errors import LLMError
+            from amplifier_foundation import sanitize_message
+            from prompt_toolkit import PromptSession
+            from prompt_toolkit.buffer import Buffer
+            from prompt_toolkit.completion import CompleteEvent
+            from prompt_toolkit.filters import has_completions
+            from prompt_toolkit.formatted_text import HTML
+            from prompt_toolkit.history import FileHistory, InMemoryHistory
+            from prompt_toolkit.key_binding import KeyBindings
+            from prompt_toolkit.shortcuts import CompleteStyle
+            from rich.panel import Panel
+
+            # On Windows without a real console, retrying the REPL would spin.
+            # This import asserts win32; on POSIX except () catches nothing.
+            if sys.platform == "win32":  # pragma: no cover - platform-specific
+                from prompt_toolkit.output.win32 import NoConsoleScreenBufferError
+
+                _TERMINAL_UNUSABLE_ERRORS = (NoConsoleScreenBufferError,)
+            else:
+                _TERMINAL_UNUSABLE_ERRORS = ()
+
+            from amplifier_foundation.paths.resolution import get_amplifier_home
+            from .commands import _load_exports
+
+            # Preserve the original commands-package import ordering and bind
+            # same-named public command objects before importing submodules.
+            _load_exports()
+            from .commands.agents import agents as agents_group
+            from .commands.allowed_dirs import allowed_dirs as allowed_dirs_group
+            from .commands.bundle import bundle as bundle_group
+            from .commands.denied_dirs import denied_dirs as denied_dirs_group
+            from .commands.init import check_first_run, init_cmd, prompt_first_run_init
+            from .commands.module import module as module_group
+            from .commands.notify import notify as notify_group
+            from .commands.provider import provider as provider_group
+            from .commands.reset import reset as reset_cmd
+            from .commands.routing import routing_group
+            from .commands.run import register_run_command
+            from .commands.session import register_session_commands
+            from .commands.source import source as source_group
+            from .commands.tool import tool as tool_group
+            from .commands.update import update as update_cmd
+            from .commands.version import version as version_cmd
+            from .console import Markdown, console
+            from .dedicated_tty_input import close_dedicated_tty_input, get_dedicated_tty_input
+            from .effective_config import get_effective_config_summary
+            from .key_manager import KeyManager
+            from .lib.settings import AppSettings
+            from .provider_diagnostics import DEFAULT_TIMEOUT_S as _PROVIDER_DIAGNOSTIC_TIMEOUT_S
+            from .provider_diagnostics import format_model_line
+            from .provider_diagnostics import invoke_list_models
+            from .provider_diagnostics import test_provider_connectivity
+            from .session_runner import (
+                SessionConfig,
+                create_initialized_session,
+                repair_transcript_if_needed,
+            )
+            from .session_store import SessionStore
+            from .stdout_offload import patch_stdout_offloaded as patch_stdout
+            from .ui.dashboard_renderer import DashboardRenderer
+            from .ui.dashboard_renderer import _redact_value as _dr_redact_value
+            from .ui.error_display import display_llm_error, display_validation_error
+            from .ui.item_renderer import ItemRenderer
+            from .ui.log_filter import LLMErrorLogFilter
+            from .ui.completion import (
+                Candidate,
+                SlashCompleter,
+                build_completion_snapshot,
+                longest_common_prefix,
+            )
+            from .ui.view_policy import resolve_view
+            from .utils.error_format import escape_markup
+            from .utils.shell_completion import (
+                can_safely_modify as _completion_can_safely_modify,
+                detect_shell as _completion_detect_shell,
+                get_shell_config_file as _completion_config_file,
+                install_completion_to_config as _install_completion,
+                is_click_completion_instruction,
+                is_completion_installed as _completion_is_installed,
+                manual_installation_instruction,
+            )
+            from .utils.version import get_core_version, get_version
+
+            logger = logging.getLogger(__name__)
+            # Attach this filter to console handlers, not the root logger:
+            # child provider/session log records would otherwise be duplicated.
+            _llm_error_filter = LLMErrorLogFilter()
+            # Completion never loads keys; ordinary startup retains that step.
+            if not os.environ.get("_AMPLIFIER_COMPLETE"):
+                KeyManager()
+
+            # Apply the original decorators in their original order. Keep the
+            # group local until registration succeeds; never publish a callback.
+            group = click.pass_context(_cli_callback)
+            group = click.option(
+                "--install-completion",
+                is_flag=True,
+                flag_value="auto",
+                default=None,
+                help="Install completion for the shell detected from $SHELL (bash, zsh, or fish)",
+            )(group)
+            group = click.version_option(
+                version=f"{get_version()} (core {get_core_version()})",
+                prog_name="amplifier",
+            )(group)
+            group = click.group(name="cli", cls=AmplifierGroup, invoke_without_command=True)(group)
+
+            from .commands.doctor import doctor
+
+            group.add_command(doctor)
+            group.add_command(agents_group)
+            group.add_command(allowed_dirs_group)
+            group.add_command(denied_dirs_group)
+            group.add_command(bundle_group)
+            group.add_command(init_cmd)
+            group.add_command(module_group)
+            group.add_command(notify_group)
+            group.add_command(provider_group)
+            group.add_command(routing_group)
+            group.add_command(source_group)
+            group.add_command(tool_group)
+            group.add_command(update_cmd)
+            group.add_command(version_cmd)
+            group.add_command(reset_cmd)
+
+            run_command = register_run_command(
+                group,
+                interactive_chat=interactive_chat,
+                execute_single=execute_single,
+                get_module_search_paths=get_module_search_paths,
+                check_first_run=check_first_run,
+                prompt_first_run_init=prompt_first_run_init,
+            )
+            register_session_commands(
+                group,
+                interactive_chat=interactive_chat,
+                execute_single=execute_single,
+                get_module_search_paths=get_module_search_paths,
+            )
+            _run_command = run_command
+            cli = group
+            _cli_ready = True
+        finally:
+            _cli_initializing = False
 
 
-# Note: The *_with_session variants were removed in favor of unified functions
-# that accept optional initial_transcript parameter for resume functionality.
-# See execute_single() and interactive_chat() above.
+def __getattr__(name):
+    if name == "cli":
+        _initialize_cli()
+        return cli
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
-_run_command = register_run_command(
-    cli,
-    interactive_chat=interactive_chat,
-    execute_single=execute_single,
-    get_module_search_paths=get_module_search_paths,
-    check_first_run=check_first_run,
-    prompt_first_run_init=prompt_first_run_init,
-)
 
-register_session_commands(
-    cli,
-    interactive_chat=interactive_chat,
-    execute_single=execute_single,
-    get_module_search_paths=get_module_search_paths,
-)
+def _guard_shared_venv_home() -> None:
+    """Refuse to run when this environment belongs to a different AMPLIFIER_HOME.
+
+    Thin CLI wrapper: all of the behavior lives in ``lib.venv_home_guard``.
+    It runs here, before ``cli()``, because it must fire ahead of *every*
+    editable install -- this package's own provider installs AND foundation's
+    ModuleActivator -- not just the ones this repo owns.
+    """
+    from .lib.venv_home_guard import SharedVenvHomeError
+    from .lib.venv_home_guard import enforce_home_ownership
+    from .lib.venv_home_guard import format_conflict
+
+    try:
+        conflict = enforce_home_ownership(sys.argv[1:])
+    except SharedVenvHomeError as e:
+        # soft_wrap: the message is nothing but paths and commands the user has
+        # to copy. Rich's default wrapping breaks a long path across lines and
+        # makes it uncopyable -- which is how a guard that names the fix stops
+        # naming the fix.
+        console.print(f"[red]{escape_markup(str(e))}[/red]", soft_wrap=True)
+        sys.exit(1)
+    except Exception as e:  # pragma: no cover - the guard must never be fatal
+        logger.debug(f"venv home guard skipped: {e}")
+        return
+
+    if conflict is not None:
+        console.print(
+            f"[yellow]{escape_markup(format_conflict(conflict, override_active=True))}[/yellow]",
+            soft_wrap=True,
+        )
+
+
+def _activate_home_env() -> None:
+    """Put this AMPLIFIER_HOME's own Python environment on ``sys.path``.
+
+    Thin CLI wrapper: the behavior lives in ``lib.home_env``. It runs after the
+    guard because the guard describes the state this is meant to make
+    impossible, and before ``cli()`` because modules installed into the overlay
+    must be importable by everything the command then does.
+
+    A no-op unless ``AMPLIFIER_HOME_ENV`` is set -- see ``lib.home_env``.
+    """
+    from .lib.home_env import activate_home_env
+
+    try:
+        added = activate_home_env()
+    except Exception as e:  # pragma: no cover - must never be fatal
+        logger.debug(f"per-home environment activation skipped: {e}")
+        return
+    if added is not None:
+        logger.debug(f"per-home environment on sys.path: {added}")
 
 
 def main():
     """Main entry point."""
+    if len(sys.argv) > 1 and sys.argv[1] == "doctor":
+        sys.dont_write_bytecode = True
+        from .commands.doctor import main as doctor_main
+
+        return doctor_main()
+    _initialize_cli()
+    completion_instruction = os.environ.get("_AMPLIFIER_COMPLETE")
+    if completion_instruction:
+        if not is_click_completion_instruction(completion_instruction):
+            click.echo("Error: Unsupported shell completion instruction.", err=True)
+            raise click.exceptions.Exit(2)
+        cli()
+        return
+    _ensure_utf8_output()
+    _configure_console_logging()
     _attach_llm_error_filter()
+    _guard_shared_venv_home()
+    _activate_home_env()
     cli()
+
+
+# Ordinary imports retain eager startup. Only the exact passive route defers
+# initialization; main() always rechecks current argv rather than this decision.
+if not (len(sys.argv) > 1 and sys.argv[1] == "doctor"):
+    _initialize_cli()
 
 
 if __name__ == "__main__":

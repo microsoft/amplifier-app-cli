@@ -1,13 +1,16 @@
 """Provider configuration management."""
 
+import importlib.metadata
 import logging
 import subprocess
 import sys
 from dataclasses import dataclass
 from typing import Any
 
+from .lib.home_env import uv_target_args
 from .lib.settings import AppSettings
 from .lib.settings import ScopeType
+from .provider_loader import ProviderSourceError
 from .provider_loader import get_provider_info
 from .provider_sources import _get_ordered_providers
 from .provider_sources import ensure_provider_installed
@@ -22,6 +25,7 @@ logger = logging.getLogger(__name__)
 _PROVIDER_DISPLAY_NAMES = {
     "anthropic": "Anthropic",
     "openai": "OpenAI",
+    "openai-chatgpt": "OpenAI ChatGPT",
     "azure-openai": "Azure OpenAI",
     "gemini": "Google Gemini",
     "ollama": "Ollama",
@@ -44,6 +48,79 @@ def _get_provider_display_name(module_id: str) -> str:
     name = module_id.replace("provider-", "")
     # Use known display name or fall back to title case
     return _PROVIDER_DISPLAY_NAMES.get(name, name.replace("-", " ").title())
+
+
+def resolve_provider_entry(
+    providers: list[dict[str, Any]], name: str
+) -> dict[str, Any] | None:
+    """Resolve a caller-supplied provider name/type to its raw config entry.
+
+    Shared resolver consolidating matching logic that was independently
+    duplicated -- and independently bugfixed for the same first-match-wins
+    priority anti-pattern in PR #214 and #215 -- across three call sites:
+      - ProviderManager.get_provider_config() (this module)
+      - commands/routing.py::_get_provider_config()
+      - commands/provider.py::_find_provider_entry()
+
+    All three consume the exact same underlying data shape: a list[dict]
+    from AppSettings.get_provider_overrides() / get_scope_provider_overrides(),
+    each dict having sibling 'module' / 'id' (optional) / 'config' keys, with
+    'priority' living inside 'config'.
+
+    Matching, in order:
+      1. 'id' field match -- unambiguous by convention (ids are expected to
+         be unique), returned immediately with no priority tie-break.
+      2. 'module' field match, tried against the union of forms used by the
+         original 3 implementations:
+           - module == name                              (full match)
+           - module == f"provider-{name}"                 (prefixed match)
+           - module.removeprefix("provider-") == name      (stripped match)
+           - module.replace("provider-", "") == name       (display-name
+             match -- mirrors commands/provider.py::_display_name(); unlike
+             removeprefix() this strips ALL occurrences of "provider-", not
+             just a leading prefix)
+         If 0 entries match, returns None. If 1+ match, resolves
+         deterministically to the highest-priority (lowest
+         config.get("priority", 100)) instance rather than whichever happens
+         to be first in list order.
+
+    Args:
+        providers: Raw provider override dicts, as returned by
+            AppSettings.get_provider_overrides() or
+            get_scope_provider_overrides().
+        name: Caller-supplied selector -- a bare type name (e.g.
+            "anthropic"), a full module id (e.g. "provider-anthropic"), or
+            an instance id.
+
+    Returns:
+        The matching provider entry dict (with its 'module'/'id'/'config'
+        keys intact), or None if no entry matches.
+    """
+    for p in providers:
+        if p.get("id") == name:
+            return p
+
+    def _module_matches(p: dict[str, Any]) -> bool:
+        module = p.get("module", "")
+        if not module:
+            return False
+        return (
+            module == name
+            or module == f"provider-{name}"
+            or module.removeprefix("provider-") == name
+            or module.replace("provider-", "") == name
+        )
+
+    matches: list[dict[str, Any]] = [p for p in providers if _module_matches(p)]
+
+    if not matches:
+        return None
+
+    def _priority(p: dict[str, Any]) -> int:
+        config = p.get("config", {})
+        return config.get("priority", 100) if isinstance(config, dict) else 100
+
+    return min(matches, key=_priority)
 
 
 @dataclass
@@ -187,21 +264,19 @@ class ProviderManager:
             logger.debug("get_provider_config: reading from merged settings")
 
         logger.debug(f"get_provider_config: found {len(providers)} providers")
-        for provider in providers:
-            module = provider.get("module")
+        entry = resolve_provider_entry(providers, provider_id)
+
+        if entry is None:
             logger.debug(
-                f"get_provider_config: checking module '{module}' against '{provider_id}'"
+                f"get_provider_config: no matching provider found for '{provider_id}'"
             )
-            if module == provider_id:
-                config = provider.get("config", {})
-                logger.debug(
-                    f"get_provider_config: found matching config with keys: {list(config.keys())}"
-                )
-                return config
+            return None
+
+        config = entry.get("config", {})
         logger.debug(
-            f"get_provider_config: no matching provider found for '{provider_id}'"
+            f"get_provider_config: found matching config with keys: {list(config.keys())}"
         )
-        return None
+        return config
 
     def list_providers(self) -> list[tuple[str, str, str]]:
         """List available provider module IDs via dynamic discovery.
@@ -213,33 +288,20 @@ class ProviderManager:
         Returns:
             List of (module_id, display_name, description) tuples
         """
-        import asyncio
-
-        from amplifier_core.loader import ModuleLoader
-
-        providers: dict[str, tuple[str, str, str]] = {}
-
-        # Discover installed providers via entry points
-        loader = ModuleLoader()
-        modules = asyncio.run(loader.discover())
-
-        for module in modules:
-            if module.type == "provider":
-                # Try to get proper display_name from provider's get_info()
-                info = get_provider_info(module.id)
-                if info and "display_name" in info:
-                    display_name = info["display_name"]
-                else:
-                    # Fallback to module's name from entry point
-                    display_name = module.name
-                providers[module.id] = (module.id, display_name, module.description)
-
-        # Always merge source-discovered providers (handles local file paths,
-        # user-added providers, and modules installed with --target flag)
-        source_providers = self._discover_providers_from_sources()
-        for module_id, provider_info in source_providers.items():
-            if module_id not in providers:
-                providers[module_id] = provider_info
+        # Select sources before any provider import. Full module discovery can
+        # execute installed packages and cache their children from another root.
+        providers = self._discover_providers_from_sources()
+        selected_sources = get_effective_provider_sources(self.config)
+        for ep in importlib.metadata.entry_points(group="amplifier.modules"):
+            module_id = ep.name
+            if not module_id.startswith("provider-") or module_id in selected_sources:
+                continue
+            info = get_provider_info(module_id)
+            providers[module_id] = (
+                module_id,
+                (info or {}).get("display_name", _get_provider_display_name(module_id)),
+                (info or {}).get("description", f"Provider: {module_id}"),
+            )
 
         # Sort alphabetically by display name (second element of tuple)
         return sorted(providers.values(), key=lambda p: p[1].lower())
@@ -273,8 +335,13 @@ class ProviderManager:
         for module_id, source_uri in ordered_providers:
             try:
                 # Resolve source to path (handles both git URLs and local paths)
-                source = source_from_uri(source_uri)
-                module_path = source.resolve()
+                try:
+                    source = source_from_uri(source_uri)
+                    module_path = source.resolve()
+                except Exception as exc:
+                    raise ProviderSourceError(
+                        f"Could not resolve the selected source for provider '{module_id}'"
+                    ) from exc
 
                 # Add to sys.path if not already there
                 path_str = str(module_path)
@@ -286,7 +353,7 @@ class ProviderManager:
                 importlib.invalidate_caches()
 
                 # Try to get provider info via direct import
-                info = get_provider_info(module_id)
+                info = get_provider_info(module_id, source_path=module_path)
                 if info:
                     display_name = info.get(
                         "display_name", _get_provider_display_name(module_id)
@@ -311,6 +378,10 @@ class ProviderManager:
                         f"Discovered provider from source (no info): {module_id}"
                     )
 
+            except ProviderSourceError:
+                # An origin conflict is not a missing SDK. Do not overwrite an
+                # installed provider or fall back to a different copy to hide it.
+                raise
             except Exception as e:
                 # For local sources, try to install with deps (same as install_known_providers)
                 if is_local_path(source_uri):
@@ -330,8 +401,7 @@ class ProviderManager:
                                 "install",
                                 "-e",
                                 str(module_path),
-                                "--python",
-                                sys.executable,
+                                *uv_target_args(),
                             ],
                             capture_output=True,
                             text=True,
@@ -348,7 +418,7 @@ class ProviderManager:
                             sys.path.insert(0, path_str)
 
                         # Retry getting provider info
-                        info = get_provider_info(module_id)
+                        info = get_provider_info(module_id, source_path=module_path)
                         if info:
                             display_name = info.get(
                                 "display_name", _get_provider_display_name(module_id)
@@ -377,6 +447,8 @@ class ProviderManager:
                                 f"Discovered local provider after install (no info): {module_id}"
                             )
 
+                    except ProviderSourceError:
+                        raise
                     except Exception as install_error:
                         # Install failed - show fallback with consistent description
                         logger.warning(
@@ -405,7 +477,7 @@ class ProviderManager:
                     if installed:
                         # Refresh Python's view of newly installed packages
                         importlib.invalidate_caches()
-                        info = get_provider_info(module_id)
+                        info = get_provider_info(module_id, source_path=module_path)
                         if info:
                             display_name = info.get(
                                 "display_name", _get_provider_display_name(module_id)

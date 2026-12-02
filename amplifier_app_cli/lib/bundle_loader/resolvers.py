@@ -16,16 +16,29 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 from importlib import metadata
 from pathlib import Path
 from typing import Any
 from typing import Protocol
 from typing import runtime_checkable
 
+from amplifier_core.module_sources import ModuleNotFoundError as CoreModuleNotFoundError
 from amplifier_foundation.paths.resolution import get_amplifier_home
 from amplifier_foundation.sources import SimpleSourceResolver
 
 logger = logging.getLogger(__name__)
+
+# The two absolute path forms Windows actually has: a drive letter
+# (``C:\...`` or ``C:/...``) and a UNC share (``\\server\share``). Used to tell
+# a local path from a package name in ``_parse_source`` -- see the comment at
+# that call site for why a Windows path otherwise gets misread as a PyPI
+# distribution name.
+#
+# Evaluated on every platform, which is safe: no legitimate package name
+# contains a backslash or an ``X:`` drive prefix, and on POSIX the ``/`` and
+# ``.`` prefixes short-circuit before this is ever reached.
+_WINDOWS_ABSOLUTE_PATH_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
 
 
 class ModuleResolutionError(Exception):
@@ -197,7 +210,7 @@ class SettingsProviderProtocol(Protocol):
 class FoundationSettingsResolver:
     """Settings-based resolver using foundation's source handling.
 
-    Uses the same 6-layer resolution strategy as StandardModuleSourceResolver,
+    Uses the same resolution strategy as StandardModuleSourceResolver,
     but returns Source objects that use foundation's GitSourceHandler for
     git operations. This ensures the NEW cache format is used:
     {repo-name}-{hash}/ instead of legacy {hash}/{ref}/ format.
@@ -206,8 +219,8 @@ class FoundationSettingsResolver:
     1. Environment variable (AMPLIFIER_MODULE_<ID>)
     2. Workspace convention (workspace_dir/<id>/)
     3. Settings provider (merges project + user settings)
-    4. Legacy module pattern (removed)
-    6. Installed package
+    4. Source hint (from bundle config)
+    5. Installed package (fallback)
     """
 
     def __init__(
@@ -330,6 +343,23 @@ class FoundationSettingsResolver:
             source.startswith("file://")
             or source.startswith("/")
             or source.startswith(".")
+            # A Windows absolute path matches none of the prefixes above -- not
+            # "file://", not "/", not "." -- so it used to fall through to the
+            # package-name branch below. A user putting a local path override in
+            # settings.yaml on Windows (`C:\src\my-module`) had it silently
+            # treated as a PyPI distribution name, and the resulting failure
+            # named a package that was never mentioned anywhere.
+            #
+            # Matches the two absolute forms Windows actually has: a drive
+            # letter (`C:\...` or `C:/...`) and a UNC share (`\\server\share`).
+            # A bare leading backslash (`\foo`, drive-relative) is deliberately
+            # NOT matched -- it is not absolute, and treating it as a path would
+            # be a guess.
+            #
+            # POSIX is unaffected: `/` and `.` already short-circuit before
+            # this, and no legitimate package name contains a backslash or a
+            # `X:` drive prefix.
+            or _WINDOWS_ABSOLUTE_PATH_RE.match(source) is not None
         ):
             return FoundationFileSource(source)
         # Assume package name
@@ -435,6 +465,18 @@ class ModuleResolver(Protocol):
         ...
 
 
+# The kernel's ``amplifier_core.module_sources.ModuleNotFoundError`` is NOT a
+# subclass of the builtin ``ModuleNotFoundError`` (it derives from ``Exception``
+# directly). Foundation's ``BundleModuleResolver`` raises the kernel class, so an
+# ``except ModuleNotFoundError:`` written against the builtin let it escape --
+# and the settings fallback below never ran for a module the bundle did not
+# pre-activate. Catch both, so the fallback policy actually applies.
+_MODULE_NOT_FOUND: tuple[type[BaseException], ...] = (
+    ModuleNotFoundError,
+    CoreModuleNotFoundError,
+)
+
+
 class AppModuleResolver:
     """Composes bundle resolver with settings-based fallback.
 
@@ -499,7 +541,7 @@ class AppModuleResolver:
         # Try bundle first (primary source)
         try:
             return self._bundle.resolve(module_id, hint)
-        except ModuleNotFoundError:
+        except _MODULE_NOT_FOUND:
             pass  # Fall through to settings resolver
 
         # Try settings resolver (fallback)
@@ -513,6 +555,53 @@ class AppModuleResolver:
                 pass  # Fall through to error
 
         # Neither worked - raise informative error
+        available = list(getattr(self._bundle, "_paths", {}).keys())
+        raise ModuleNotFoundError(
+            f"Module '{module_id}' not found in bundle or user settings. "
+            f"Bundle contains: {available}. "
+            f"Ensure the module is included in the bundle or configure a provider in settings."
+        )
+
+    async def async_resolve(
+        self, module_id: str, source_hint: Any = None, profile_hint: Any = None
+    ) -> Any:
+        """Resolve with the bundle resolver's lazy activation, then the same fallback.
+
+        The kernel loader prefers ``async_resolve`` when a resolver exposes it
+        (amplifier_core/loader.py) and only then can a module that was NOT
+        pre-activated at ``Bundle.prepare()`` time still load: foundation's
+        ``BundleModuleResolver.async_resolve`` activates such a module on demand
+        from its ``source_hint`` (clone, install deps, register in ``_paths``).
+
+        Without this method the loader fell to the sync ``resolve()`` above, where
+        the wrapped bundle resolver can only answer for already-activated modules
+        -- so any hook/tool that reaches the mount plan AFTER prepare() (the
+        settings-injected ``hooks-routing`` from ``routing.matrix`` is the
+        measured case) failed at mount with "not found in prepared bundle" even
+        though its mount-plan entry carried a perfectly good ``source``. This
+        wrapper is mounted as the session's ``module-source-resolver`` at root
+        AND inherited by every child session, so the gap was total.
+
+        Policy is unchanged: bundle first, settings second, informative error.
+        """
+        hint = profile_hint if profile_hint is not None else source_hint
+
+        bundle_async = getattr(self._bundle, "async_resolve", None)
+        try:
+            if callable(bundle_async):
+                return await bundle_async(module_id, source_hint=hint)
+            return self._bundle.resolve(module_id, hint)
+        except _MODULE_NOT_FOUND:
+            pass  # Fall through to settings resolver
+
+        if self._settings is not None:
+            try:
+                result = self._settings.resolve(module_id, hint)
+                logger.debug(f"Resolved '{module_id}' from settings fallback")
+                return result
+            except Exception as e:
+                logger.debug(f"Settings fallback failed for '{module_id}': {e}")
+
         available = list(getattr(self._bundle, "_paths", {}).keys())
         raise ModuleNotFoundError(
             f"Module '{module_id}' not found in bundle or user settings. "

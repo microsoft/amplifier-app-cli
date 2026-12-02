@@ -9,8 +9,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from typing import Literal
+from typing import TYPE_CHECKING
 
 import yaml
+
+if TYPE_CHECKING:
+    from filelock import BaseFileLock
+
+from amplifier_foundation.paths.resolution import get_amplifier_home
+from ..utils.atomic_write import atomic_write_yaml
 
 Scope = Literal["local", "project", "global", "session"]
 
@@ -50,6 +57,21 @@ def _name_resolves_into_cwd(name: str) -> bool:
     return resolve_bundle_in_path(project_bundles, name) is not None
 
 
+def get_custom_routing_dir() -> Path:
+    """Single source of truth for where user-authored routing matrices live.
+
+    ``amplifier routing save`` / ``amplifier init`` (see
+    ``commands/routing.py`` ``save_custom_matrix()``) write user matrices
+    here. Both ``commands/routing.py`` (``_discover_matrix_files()``, used by
+    ``amplifier routing list``/``show``) and ``runtime/config.py``
+    (``resolve_bundle_config()``, used at session start) must resolve this
+    same directory, or a matrix that is *listable* can silently fail to be
+    *loadable* -- the exact "Matrix file not found -- routing disabled" bug
+    this function exists to prevent by construction.
+    """
+    return get_amplifier_home() / "routing"
+
+
 @dataclass(frozen=True)
 class NotificationFlags:
     """Resolved notification enablement. Single source of truth for the two
@@ -82,7 +104,7 @@ class SettingsPaths:
     def default(cls) -> SettingsPaths:
         """Create default paths for standard amplifier layout."""
         return cls(
-            global_settings=Path.home() / ".amplifier" / "settings.yaml",
+            global_settings=get_amplifier_home() / "settings.yaml",
             project_settings=Path.cwd() / ".amplifier" / "settings.yaml",
             local_settings=Path.cwd() / ".amplifier" / "settings.local.yaml",
             session_settings=None,
@@ -93,8 +115,7 @@ class SettingsPaths:
         """Create paths including session-scoped settings."""
         base = cls.default()
         base.session_settings = (
-            Path.home()
-            / ".amplifier"
+            get_amplifier_home()
             / "projects"
             / project_slug
             / "sessions"
@@ -127,37 +148,18 @@ class AppSettings:
         new_paths = SettingsPaths.with_session(session_id, project_slug)
         return AppSettings(new_paths)
 
-    def _merge_paths(self, paths: list[Path]) -> dict[str, Any]:
-        """Merge settings from the given ordered list of paths (later paths win)."""
-        result: dict[str, Any] = {}
-        for path in paths:
-            if path.exists():
-                try:
-                    with open(path, encoding="utf-8") as f:
-                        content = yaml.safe_load(f) or {}
-                    result = self._deep_merge(result, content)
-                except Exception:
-                    pass  # Skip malformed files
-        return result
-
-    def _trusted_paths(self) -> list[Path]:
-        """Return the ordered list of trusted (outside-cwd) settings paths."""
-        paths = [self.paths.global_settings]
-        if self.paths.session_settings:
-            paths.append(self.paths.session_settings)
-        return paths
-
     def get_merged_settings(self) -> dict[str, Any]:
         """Load and merge settings from all scopes."""
-        # Order: global -> project -> local -> session (most specific wins)
-        paths_to_check = [
-            self.paths.global_settings,
-            self.paths.project_settings,
-            self.paths.local_settings,
-        ]
-        if self.paths.session_settings:
-            paths_to_check.append(self.paths.session_settings)
-        return self._merge_paths(paths_to_check)
+        from amplifier_foundation.settings import read_settings
+
+        return read_settings(
+            (
+                self.paths.global_settings,
+                self.paths.project_settings,
+                self.paths.local_settings,
+                self.paths.session_settings,
+            )
+        )
 
     def get_trusted_settings(self) -> dict[str, Any]:
         """Merge ONLY scopes outside the working directory (global + session).
@@ -167,7 +169,30 @@ class AppSettings:
         project/local scopes live inside the possibly-cloned working directory and
         must not be allowed to introduce or redirect code.
         """
-        return self._merge_paths(self._trusted_paths())
+        from amplifier_foundation.settings import read_settings
+
+        return read_settings(
+            (self.paths.global_settings, self.paths.session_settings)
+        )
+
+    # ----- UI settings -----
+
+    def get_slash_popup_enabled(self) -> bool:
+        """Return whether typing a leading slash automatically opens its menu.
+
+        This is a client preference, not bundle runtime configuration. Only a
+        YAML boolean overrides the default so malformed values safely retain
+        the default enabled behavior.
+        """
+        settings = self.get_merged_settings()
+        ui_settings = settings.get("ui")
+        if not isinstance(ui_settings, dict):
+            return True
+        slash_popup_settings = ui_settings.get("slash_popup")
+        if not isinstance(slash_popup_settings, dict):
+            return True
+        enabled = slash_popup_settings.get("enabled")
+        return enabled if isinstance(enabled, bool) else True
 
     # ----- Bundle settings -----
 
@@ -374,8 +399,8 @@ class AppSettings:
 
         Migration is idempotent - skipped if already migrated.
         """
-        legacy_path = Path.home() / ".amplifier" / "bundle-registry.yaml"
-        migrated_marker = Path.home() / ".amplifier" / "bundle-registry.yaml.migrated"
+        legacy_path = get_amplifier_home() / "bundle-registry.yaml"
+        migrated_marker = get_amplifier_home() / "bundle-registry.yaml.migrated"
 
         # Skip if no legacy file or already migrated
         if not legacy_path.exists() or migrated_marker.exists():
@@ -450,40 +475,10 @@ class AppSettings:
                           local). Use for run/prepare paths to prevent folder-origin
                           provider sources from injecting code.
         """
-        from .merge_utils import _provider_key, merge_module_items  # noqa: F401
-
-        result: list[dict[str, Any]] = []
-
-        # When trusted_only=True, skip project + local (those live inside the cwd).
-        # Order is always: global (lowest) → [project → local] → session (highest).
-        if trusted_only:
-            paths_to_check: list[Path | None] = [
-                self.paths.global_settings,
-                self.paths.session_settings,
-            ]
-        else:
-            # Scope priority order: global (lowest) → project → local → session (highest)
-            paths_to_check = [
-                self.paths.global_settings,
-                self.paths.project_settings,
-                self.paths.local_settings,
-                self.paths.session_settings,
-            ]
-
-        for path in paths_to_check:
-            if path is None or not path.exists():
-                continue
-            try:
-                with open(path, encoding="utf-8") as f:
-                    content = yaml.safe_load(f) or {}
-                scope_providers = content.get("config", {}).get("providers", [])
-                if not isinstance(scope_providers, list) or not scope_providers:
-                    continue
-                result = self._merge_provider_lists(result, scope_providers)
-            except Exception:
-                pass
-
-        return result
+        settings = (
+            self.get_trusted_settings() if trusted_only else self.get_merged_settings()
+        )
+        return settings.get("config", {}).get("providers", [])
 
     def _merge_provider_lists(
         self,
@@ -1156,8 +1151,7 @@ class AppSettings:
         # Also check session-scoped settings if session context provided
         if session_id and project_slug:
             session_settings_path = (
-                Path.home()
-                / ".amplifier"
+                get_amplifier_home()
                 / "projects"
                 / project_slug
                 / "sessions"
@@ -1345,11 +1339,49 @@ class AppSettings:
             return {}
 
     def _write_scope(self, scope: Scope, settings: dict[str, Any]) -> None:
-        """Write settings to a specific scope."""
+        """Write settings to a specific scope.
+
+        Before the atomic write below, scans any ``config.providers``
+        entries for literal plaintext secrets and rewrites them to
+        ``${VAR}`` placeholders backed by ``~/.amplifier/keys.env``. This
+        is the single bypass-proof funnel used by all provider write call
+        sites, so no scope's settings.yaml -- global, project, or local --
+        can ever end up holding a literal secret value. Runs synchronously
+        before the write proceeds: if it raises, this method's own write
+        never happens and the old scope file is preserved untouched.
+
+        Atomic write (tmp-file-in-same-dir, fsync, ``os.replace`` -- see
+        ``utils/atomic_write.py``) so a crash or a concurrent writer
+        mid-write can't corrupt the file: a reader always sees either the
+        old or the new content, never a partial write. See
+        docs/designs/provider-instance-credentials.md §5.5.
+        """
+        providers = (settings.get("config") or {}).get("providers")
+        if isinstance(providers, list) and providers:
+            # Lazy import breaks the settings<->provider_config_utils
+            # cycle -- same convention already used for merge_utils in
+            # get_provider_overrides() above.
+            from ..provider_config_utils import normalize_provider_secrets
+
+            normalize_provider_secrets(self, settings, scope)
+
+        path = self._get_scope_path(scope)
+        atomic_write_yaml(path, settings, sort_keys=True)
+
+    def _scope_lock(self, scope: Scope) -> BaseFileLock:
+        """Advisory file lock guarding the read-modify-write critical
+        section for a scope's settings file.
+
+        Callers must hold this for the *entire* read-check-write sequence,
+        not just the final ``_write_scope`` call -- locking only the write
+        and not the read that precedes it does not close the race. See
+        docs/designs/provider-instance-credentials.md §5.5.
+        """
+        from filelock import FileLock
+
         path = self._get_scope_path(scope)
         path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            yaml.safe_dump(settings, f, default_flow_style=False)
+        return FileLock(str(path) + ".lock", timeout=10)
 
     def _update_setting(self, key: str, value: Any, scope: Scope) -> None:
         """Update a single setting at specified scope."""

@@ -1,20 +1,37 @@
 """Update command for Amplifier CLI."""
 
 import asyncio
-from typing import TYPE_CHECKING, Any
+from collections.abc import Iterable
+from dataclasses import dataclass
+from dataclasses import replace
+import hashlib
+import os
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import SplitResult, parse_qs, unquote, urlsplit
 
 import click
 from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
+from amplifier_foundation import BundleRegistry
+from amplifier_foundation.updates import BundleStatus as _BundleStatus
+
+from amplifier_foundation.paths.resolution import get_amplifier_home
 from ..lib.bundle_loader import AppBundleDiscovery
-from ..paths import create_bundle_registry
+
+# Reused rather than reimplemented: bundle preparation already derives a
+# human-readable name from a behavior URI, and a second copy of that rule here
+# would drift from the one users see everywhere else.
+from ..lib.bundle_loader.prepare import _extract_behavior_name
+from ..lib.settings import AppSettings
 from ..paths import create_config_manager
+from ..utils.atomic_write import atomic_write_json
 from ..utils.display import create_sha_text
-from ..utils.display import create_status_symbol
-from ..utils.display import print_legend
 from ..utils.error_format import escape_markup
+from ..utils.file_uri import file_uri_path_value as _file_uri_path_value
+from ..utils.include_graph import local_source_path
 from ..utils.settings_manager import save_update_last_check
 from ..utils.source_status import check_all_sources
 from ..utils.update_executor import execute_updates
@@ -23,6 +40,514 @@ if TYPE_CHECKING:
     from amplifier_foundation import BundleStatus
 
 console = Console()
+
+
+@dataclass
+class TransitiveBundleStatus(_BundleStatus):
+    """A bundle reachable only through another bundle's ``includes:``.
+
+    A plain ``BundleStatus`` cannot say *why* a source is in the closure, and
+    a transitive source needs exactly that: it has no registry entry and no
+    settings entry, so without an attribution the row would appear from
+    nowhere. Carrying it on the status object keeps
+    ``_check_all_bundle_status()``'s return type unchanged -- several tests
+    substitute a plain ``dict[str, BundleStatus]`` for it -- while letting the
+    renderer and the executor branch on ``included_by``.
+    """
+
+    included_by: str = ""
+    """Immediate includer -- the honest answer to 'who pulls this in?'."""
+
+    included_under: str = ""
+    """Registered root the walk started from -- what the table groups by."""
+
+    is_pinned: bool = False
+    """Ref is a commit SHA or version tag: reported, never refreshed."""
+
+
+@dataclass
+class DeclaredModuleStatus(TransitiveBundleStatus):
+    """An exact module source, not a bundle URI to load or compose."""
+
+    module_id: str = ""
+    overridden_sources: tuple[str, ...] = ()
+
+    @property
+    def has_updates(self) -> bool:
+        return any(
+            source.has_update is True and not source.is_pinned and not source.error
+            for source in self.sources
+        )
+
+
+SourceReportState = Literal[
+    "current",
+    "download",
+    "update",
+    "refresh_cache",
+    "not_checked",
+    "pinned",
+    "pinned_missing",
+    "local_changes",
+    "mixed_actions",
+    "local",
+    "packaged",
+    "missing_path",
+    "check_failed",
+]
+
+_ACTIONABLE_REPORT_STATES = {"download", "update", "refresh_cache"}
+_REPORT_STATE_LABELS: dict[SourceReportState, str] = {
+    "current": "Current",
+    "download": "Download",
+    "update": "Update",
+    "refresh_cache": "Refresh cache",
+    "not_checked": "Not checked",
+    "pinned": "Pinned",
+    "pinned_missing": "Pinned; not cached",
+    "local_changes": "Local changes",
+    "mixed_actions": "Mixed actions",
+    "local": "Local",
+    "packaged": "Packaged",
+    "missing_path": "Missing path",
+    "check_failed": "Check failed",
+}
+
+
+_INVALID_APP_SOURCE_PREFIX = "<invalid-app-source:"
+
+
+def _safe_urlsplit(uri: str) -> SplitResult | None:
+    """Split a configured URI without allowing malformed input to break reporting."""
+
+    try:
+        return urlsplit(uri)
+    except ValueError:
+        return None
+
+
+def _invalid_app_source_key(value: object) -> str:
+    """Create a stable internal identity without rendering malformed settings."""
+
+    digest = hashlib.sha256(repr(value).encode("utf-8", errors="backslashreplace")).hexdigest()
+    return f"{_INVALID_APP_SOURCE_PREFIX}{digest}>"
+
+
+def _is_valid_app_source(uri: str) -> bool:
+    """Accept only location URIs the app-bundle setting can load."""
+
+    transport_uri = uri.removeprefix("git+").removeprefix("zip+")
+    parsed = _safe_urlsplit(transport_uri)
+    if parsed is None:
+        return False
+    if parsed.scheme.lower() == "file":
+        return _file_uri_path_value(transport_uri, windows=os.name == "nt") is not None
+    if parsed.scheme.lower() not in {"http", "https", "ssh", "git"}:
+        return False
+    try:
+        return bool(parsed.hostname)
+    except ValueError:
+        return False
+
+
+def _file_uri_path(uri: str) -> Path | None:
+    """Return the local path represented by a file URI, without its fragment."""
+
+    path_value = _file_uri_path_value(uri, windows=os.name == "nt")
+    if path_value is None:
+        return None
+    return Path(path_value)
+
+
+def _app_cli_packaged_bundle_root() -> Path | None:
+    """Return the wheel-only app-cli bundle directory, if this is a wheel install.
+
+    A source checkout deliberately does *not* count: its overlay is at the
+    repository root, whereas a built wheel force-includes it under the Python
+    package's ``_bundle`` directory.
+    """
+
+    import amplifier_app_cli
+
+    candidate = Path(amplifier_app_cli.__file__).resolve().parent / "_bundle"
+    return candidate if candidate.is_dir() else None
+
+
+def _is_packaged_app_cli_bundle(path: Path) -> bool:
+    """Whether *path* is physically inside this installed wheel's overlay."""
+
+    root = _app_cli_packaged_bundle_root()
+    if root is None:
+        return False
+    try:
+        path.resolve().relative_to(root.resolve())
+    except ValueError:
+        return False
+    return True
+
+
+def _check_failure_reason(error: object) -> str:
+    """Map arbitrary checker failures to a safe, stable user-facing reason."""
+
+    message = str(error).lower()
+    if message == "invalid source":
+        return message
+    if message == "incomplete cached module discovery":
+        return "incomplete module discovery"
+    if isinstance(error, TimeoutError) or "timeout" in message or "timed out" in message:
+        return "timeout"
+    if "rate limit" in message or "too many requests" in message or " 429" in message:
+        return "rate limit"
+    if (
+        "authentication" in message
+        or "unauthorized" in message
+        or "credential" in message
+        or " 401" in message
+    ):
+        return "authentication"
+    if "permission" in message or "forbidden" in message or " 403" in message:
+        return "permission"
+    if "not found" in message or " 404" in message:
+        return "not found"
+    if any(
+        token in message
+        for token in ("network", "connection", "dns", "socket", "connect", "proxy")
+    ):
+        return "network"
+    return "status check failed"
+
+
+def _source_report_state_text(source: Any, state: SourceReportState | None = None) -> Text:
+    """Render one source status, exposing failures without exposing exception text."""
+
+    state = state or _classify_source_status(source)
+    text = _report_state_text(state)
+    if state == "check_failed":
+        text.append(f": {_check_failure_reason(source.error)}", style="dim")
+    return text
+
+
+def _classify_source_status(
+    source: Any, *, has_local_changes: bool = False
+) -> SourceReportState:
+    """Return a presentation-only status without deriving action eligibility."""
+
+    if getattr(source, "error", None):
+        return "check_failed"
+
+    file_path = local_source_path(getattr(source, "source_uri", ""))
+    if file_path is not None:
+        if not file_path.exists():
+            return "missing_path"
+        if getattr(source, "is_pinned", False):
+            return "pinned" if source.is_cached else "pinned_missing"
+        if has_local_changes:
+            return "local_changes"
+        # A file URI is a local artifact first. A well-known editable bundle
+        # retains Current/Update only after a complete remote comparison.
+        has_confirmed_remote_comparison = (
+            source.has_update is True
+            and bool(source.cached_commit and source.remote_commit)
+        ) or (
+            source.has_update is False
+            and bool(source.cached_commit)
+            and source.cached_commit == source.remote_commit
+        )
+        if has_confirmed_remote_comparison:
+            # Continue into the established Current/Update classification.
+            pass
+        else:
+            return "packaged" if _is_packaged_app_cli_bundle(file_path) else "local"
+
+    if getattr(source, "is_pinned", False):
+        return "pinned" if source.is_cached else "pinned_missing"
+    if has_local_changes:
+        return "local_changes"
+    if source.has_update is not True:
+        if (
+            source.has_update is False
+            and source.is_cached
+            and source.cached_commit
+            and source.remote_commit
+            and source.cached_commit == source.remote_commit
+        ):
+            return "current"
+        return "not_checked"
+    if not source.remote_commit:
+        return "not_checked"
+    if not source.is_cached:
+        return "download"
+    if not source.cached_commit:
+        return "refresh_cache"
+    return "update" if source.cached_commit != source.remote_commit else "not_checked"
+
+
+def _revision_report_state(
+    local_sha: str | None,
+    remote_sha: str | None,
+    *,
+    has_local_changes: bool = False,
+    checked: bool = True,
+) -> SourceReportState:
+    """Classify a known revision comparison for display only."""
+
+    if has_local_changes:
+        return "local_changes"
+    if (
+        not checked
+        or not local_sha
+        or not remote_sha
+        or local_sha == "unknown"
+        or remote_sha == "unknown"
+    ):
+        return "not_checked"
+    return "current" if local_sha == remote_sha else "update"
+
+
+def _bundle_source_states(status: "BundleStatus") -> tuple[SourceReportState, ...]:
+    """Classify every source, treating an empty bundle as unchecked."""
+
+    if not status.sources:
+        return ("not_checked",)
+    return tuple(
+        _classify_source_status(
+            source, has_local_changes=bool(getattr(source, "_has_local_changes", False))
+        )
+        for source in status.sources
+    )
+
+
+def _bundle_action_states(status: "BundleStatus") -> tuple[SourceReportState, ...]:
+    """Return each distinct actionable source state in stable display order."""
+
+    states = _bundle_source_states(status)
+    return tuple(
+        state
+        for state in ("download", "refresh_cache", "update")
+        if state in states
+    )
+
+
+def _classify_bundle_status(status: "BundleStatus") -> SourceReportState:
+    """Collapse a bundle's source statuses into one visible, non-counting label."""
+
+    if not status.sources:
+        return "not_checked"
+    if getattr(status, "is_pinned", False):
+        return "pinned_missing" if any(not s.is_cached for s in status.sources) else "pinned"
+
+    states = _bundle_source_states(status)
+    action_states = _bundle_action_states(status)
+    if len(action_states) > 1:
+        return "mixed_actions"
+    if action_states:
+        return action_states[0]
+    if "local_changes" in states:
+        return "local_changes"
+    if "check_failed" in states:
+        return "check_failed"
+    if "missing_path" in states:
+        return "missing_path"
+    if "local" in states:
+        return "local"
+    if "packaged" in states:
+        return "packaged"
+    if "not_checked" in states:
+        return "not_checked"
+    if "pinned_missing" in states:
+        return "pinned_missing"
+    if "pinned" in states:
+        return "pinned"
+    return "current"
+
+
+def _bundle_report_plan(
+    bundle_results: dict[str, "BundleStatus"] | None,
+) -> dict[str, SourceReportState]:
+    """Build the one presentation plan used by every update report surface."""
+
+    return {
+        name: _classify_bundle_status(status)
+        for name, status in (bundle_results or {}).items()
+    }
+
+
+def _report_state_text(state: SourceReportState) -> Text:
+    """Render a plain-language report state with the corresponding neutral color."""
+
+    style = (
+        "yellow"
+        if state in _ACTIONABLE_REPORT_STATES
+        else "cyan"
+        if state == "local_changes"
+        else "green"
+        if state == "current"
+        else "dim"
+    )
+    return Text(_REPORT_STATE_LABELS[state], style=style)
+
+
+def _bundle_report_state_text(
+    status: "BundleStatus", state: SourceReportState
+) -> Text:
+    """Describe a bundle's composite action plan without changing its selection."""
+
+    if state == "mixed_actions":
+        actions = " + ".join(
+            _REPORT_STATE_LABELS[action].lower()
+            for action in _bundle_action_states(status)
+        )
+        text = Text(f"Mixed actions ({actions})", style="yellow")
+    else:
+        text = _report_state_text(state)
+
+    failure_reasons = sorted(
+        {
+            _check_failure_reason(source.error)
+            for source in status.sources
+            if getattr(source, "error", None)
+        }
+    )
+    if failure_reasons:
+        # An actionable sibling must stay actionable, but a failed check must
+        # never disappear behind its sibling's Update label.
+        if state != "check_failed":
+            text.append("; check failed", style="dim")
+        text.append(f": {', '.join(failure_reasons)}", style="dim")
+    return text
+
+
+def _bundle_action_phrase(status: "BundleStatus") -> str:
+    """Turn a composite action set into a compact, grammatical noun phrase."""
+
+    nouns = {
+        "download": "downloads",
+        "refresh_cache": "cache refreshes",
+        "update": "updates",
+    }
+    parts = [nouns[action] for action in _bundle_action_states(status)]
+    if len(parts) == 2:
+        return f"{parts[0]} and {parts[1]}"
+    if len(parts) > 2:
+        return f"{', '.join(parts[:-1])}, and {parts[-1]}"
+    return parts[0] if parts else "unconfirmed operations"
+
+
+def _bundle_action_lines(
+    bundle_names: list[str],
+    plan: dict[str, SourceReportState],
+    bundle_results: dict[str, "BundleStatus"],
+) -> list[str]:
+    """Group selected bundle targets by their existing, presentation-only plan."""
+
+    counts: dict[tuple[SourceReportState, str], int] = {}
+    mixed: dict[tuple[str, str], int] = {}
+    for name in bundle_names:
+        kind = (
+            "module"
+            if isinstance(bundle_results[name], DeclaredModuleStatus)
+            else "bundle"
+        )
+        state = plan.get(name, "not_checked")
+        if state == "mixed_actions":
+            phrase = _bundle_action_phrase(bundle_results[name])
+            mixed[phrase, kind] = mixed.get((phrase, kind), 0) + 1
+        else:
+            counts[state, kind] = counts.get((state, kind), 0) + 1
+    lines = [
+        f"{_REPORT_STATE_LABELS[state]} {count} {kind}{'s' if count != 1 else ''}"
+        for kind in ("bundle", "module")
+        for state in ("download", "refresh_cache", "update")
+        if (count := counts.get((state, kind), 0))
+    ]
+    lines.extend(
+        f"Process {count} {kind}{'s' if count != 1 else ''} with {phrase}"
+        for (phrase, kind), count in mixed.items()
+    )
+    neutral_phrases = {
+        "local_changes": "local changes",
+        "local": "local sources",
+        "packaged": "packaged sources",
+        "missing_path": "missing paths",
+        "check_failed": "failed checks",
+        "not_checked": "unconfirmed sources",
+    }
+    lines.extend(
+        f"Process {count} {kind}{'s' if count != 1 else ''} with {phrase}"
+        for kind in ("bundle", "module")
+        for state, phrase in neutral_phrases.items()
+        if (count := counts.get((state, kind), 0))
+    )
+    return lines
+
+
+def _bundle_completion_verb(state: SourceReportState | None) -> str:
+    """Use the checked report plan for a completed bundle operation."""
+
+    return {
+        "download": "Downloaded",
+        "refresh_cache": "Refreshed",
+        "update": "Updated",
+    }.get(state or "not_checked", "Processed")
+
+
+def _bundle_failure_verb(state: SourceReportState | None) -> str:
+    """Describe a failed operation without implying it completed successfully."""
+
+    return {
+        "download": "Failed to download",
+        "refresh_cache": "Failed to refresh",
+        "update": "Failed to update",
+    }.get(state or "not_checked", "Failed to process")
+
+
+def _unconfirmed_source_counts(
+    report, bundle_results: dict[str, "BundleStatus"] | None, umbrella_deps
+) -> tuple[int, int, int]:
+    """Count report rows that cannot support an all-current claim."""
+
+    unchecked: set[str] = set()
+    local_changes: set[str] = set()
+    pinned: set[str] = set()
+
+    for status in (bundle_results or {}).values():
+        if not status.sources:
+            unchecked.add(status.bundle_source or status.bundle_name)
+            continue
+        for source in status.sources:
+            key = source.source_uri
+            state = _classify_source_status(
+                source, has_local_changes=bool(getattr(source, "_has_local_changes", False))
+            )
+            if state in ("not_checked", "check_failed", "missing_path", "local", "packaged"):
+                unchecked.add(key)
+            elif state == "local_changes":
+                local_changes.add(key)
+            elif state in ("pinned", "pinned_missing"):
+                pinned.add(key)
+
+    for status in report.local_file_sources:
+        key = f"local:{status.name}"
+        if status.uncommitted_changes or status.unpushed_commits:
+            local_changes.add(key)
+        elif not status.has_remote or not status.remote_sha:
+            unchecked.add(key)
+
+    for status in report.cached_git_sources:
+        if not status.remote_sha or status.remote_sha == "unknown":
+            unchecked.add(f"module:{status.name}")
+
+    for dependency in umbrella_deps or []:
+        remote = dependency.get("remote_sha")
+        if dependency.get("is_local"):
+            if dependency.get("has_changes"):
+                local_changes.add(f"package:{dependency['name']}")
+            else:
+                unchecked.add(f"package:{dependency['name']}")
+        elif not remote or remote == "unknown":
+            unchecked.add(f"package:{dependency['name']}")
+
+    return len(unchecked), len(local_changes), len(pinned)
 
 
 def _normalize_git_url(url: str) -> str:
@@ -41,6 +566,226 @@ def _normalize_git_url(url: str) -> str:
     if not url.startswith("file://") and "@" in url:
         url = url.split("@")[0]
     return url.rstrip("/")
+
+
+def _strip_uri_fragment(uri: str) -> str:
+    """Drop a URI's #fragment, keeping the ref intact.
+
+    Examples:
+        git+https://github.com/org/bundle@main#subdirectory=behaviors/x.yaml
+        -> git+https://github.com/org/bundle@main
+
+    Deliberately not _normalize_git_url(): that also strips ``@ref``, which
+    would collapse ``@main`` and ``@v2`` into a single update target. The
+    subdirectory fragment is the only part redundant with the repo's root
+    bundle - the ref is not.
+    """
+    return uri.split("#", 1)[0]
+
+
+def _is_bundle_source_key(key: str) -> bool:
+    """Whether a key represents a source rather than a registry alias."""
+
+    return local_source_path(key) is not None or key.startswith(
+        (_INVALID_APP_SOURCE_PREFIX, "git+", "zip+", "file://", "http://", "https://")
+    )
+
+
+def _safe_bundle_display_base_name(key: str) -> str:
+    """Return a readable label without falling back to a raw malformed URI."""
+
+    if key.startswith(_INVALID_APP_SOURCE_PREFIX):
+        return "invalid source"
+    if "://" not in key:
+        return key
+    parsed = _safe_urlsplit(key.removeprefix("git+"))
+    if parsed is None:
+        return "bundle"
+    if parsed.scheme.lower() == "file":
+        fragment = parse_qs(parsed.fragment).get("subdirectory", [])
+        candidate = fragment[0] if fragment else unquote(parsed.path).rstrip("/").rsplit("/", 1)[-1]
+        return Path(candidate).stem or candidate or "local bundle"
+    try:
+        derived = _extract_behavior_name(key)
+    except (TypeError, ValueError):
+        derived = key
+    if "://" not in derived:
+        return derived
+    leaf = unquote(parsed.path).rstrip("/").rsplit("/", 1)[-1]
+    return leaf.split("@", 1)[0].removesuffix(".git") or "bundle"
+
+
+def _bundle_source_label_parts(key: str) -> tuple[str, ...]:
+    """Return progressively more-specific safe source discriminators."""
+
+    if key.startswith(_INVALID_APP_SOURCE_PREFIX):
+        return ("invalid source",)
+    parsed = _safe_urlsplit(key.removeprefix("git+"))
+    if parsed is None:
+        return ("app source",)
+    if parsed.scheme.lower() == "file":
+        path_value = _file_uri_path_value(key, windows=os.name == "nt")
+        if not path_value:
+            return ("local source",)
+        components = [
+            component
+            for component in path_value.replace("\\", "/").rstrip("/").split("/")
+            if component
+        ]
+        parents = list(reversed(components[:-1]))
+        return tuple([f"local {parents[0]}", *parents[1:]]) if parents else ("local source",)
+
+    repo_path, marker, ref = unquote(parsed.path).rpartition("@")
+    if not marker:
+        repo_path, ref = unquote(parsed.path), ""
+    path_parts = [part for part in repo_path.split("/") if part]
+    repo = path_parts[-1].removesuffix(".git") if path_parts else ""
+    owner = path_parts[-2] if len(path_parts) > 1 else ""
+    repository = "/".join(part for part in (owner, repo) if part)
+    subdirectory = parse_qs(parsed.fragment).get("subdirectory", [""])[0]
+    try:
+        host = parsed.hostname or ""
+    except ValueError:
+        host = ""
+    scheme = key.split(":", 1)[0].lower()
+    return tuple(part for part in (repository, f"@{ref}" if ref else "", subdirectory, host, scheme) if part)
+
+
+def _minimal_unique_qualifiers(keys: list[str]) -> dict[str, str]:
+    """Find the shortest safe qualifier that distinguishes each source."""
+
+    parts = {key: _bundle_source_label_parts(key) for key in keys}
+    for width in range(1, max((len(value) for value in parts.values()), default=0) + 1):
+        candidates = {key: " ".join(value[:width]) for key, value in parts.items()}
+        if all(candidates.values()) and len(set(candidates.values())) == len(candidates):
+            return candidates
+    return {key: " ".join(value) for key, value in parts.items()}
+
+
+def _source_hash_suffixes(keys: list[str]) -> dict[str, str]:
+    """Return full deterministic opaque digests for irreducible source collisions."""
+
+    digests = {
+        key: hashlib.sha256(
+            b"amplifier-update-label\x00"
+            + key.encode("utf-8", errors="surrogatepass")
+        ).hexdigest()
+        for key in keys
+    }
+    return digests
+
+
+def _resolve_remaining_label_collisions(labels: dict[str, str]) -> None:
+    """Append source-derived hashes until every generated label is globally unique."""
+
+    source_bases: dict[str, str] = {}
+    for _ in range(15):
+        groups: dict[str, list[str]] = {}
+        for key, label in labels.items():
+            groups.setdefault(label, []).append(key)
+        conflicting_sources = [
+            key
+            for keys in groups.values()
+            if len(keys) > 1
+            for key in keys
+            if _is_bundle_source_key(key)
+        ]
+        if not conflicting_sources:
+            return
+
+        for key in conflicting_sources:
+            source_bases.setdefault(key, labels[key])
+        fixed_labels = {
+            label
+            for key, label in labels.items()
+            if key not in conflicting_sources
+        }
+        digests = _source_hash_suffixes(conflicting_sources)
+        for length in range(8, 65, 4):
+            candidates = {
+                key: f"{source_bases[key]} [{digests[key][:length]}]"
+                for key in conflicting_sources
+            }
+            if (
+                len(set(candidates.values())) == len(candidates)
+                and not fixed_labels.intersection(candidates.values())
+            ):
+                labels.update(candidates)
+                break
+        else:
+            labels.update(
+                {
+                    key: f"{source_bases[key]} [{digests[key]}]"
+                    for key in conflicting_sources
+                }
+            )
+    raise RuntimeError("could not derive globally unique bundle display labels")
+
+
+def _bundle_display_names(bundle_keys: Iterable[str]) -> dict[str, str]:
+    """Map update keys to globally unique, credential-safe display labels."""
+
+    keys = list(bundle_keys)
+    labels = {key: _safe_bundle_display_base_name(key) for key in keys}
+    grouped: dict[str, list[str]] = {}
+    for key, label in labels.items():
+        grouped.setdefault(label, []).append(key)
+
+    for base, colliding in grouped.items():
+        source_keys = [key for key in colliding if _is_bundle_source_key(key)]
+        alias_keys = [key for key in colliding if not _is_bundle_source_key(key)]
+        if len(colliding) < 2 or not source_keys:
+            continue
+        if alias_keys and len(source_keys) == 1:
+            labels[source_keys[0]] = f"{base} (app source)"
+            continue
+        qualifiers = _minimal_unique_qualifiers(source_keys)
+        for key in source_keys:
+            labels[key] = f"{base} ({qualifiers[key] or 'app source'})"
+
+    regrouped: dict[str, list[str]] = {}
+    for key, label in labels.items():
+        regrouped.setdefault(label, []).append(key)
+    for label, colliding in regrouped.items():
+        source_keys = [key for key in colliding if _is_bundle_source_key(key)]
+        if len(colliding) > 1 and source_keys:
+            for key in source_keys:
+                hint = " ".join(_bundle_source_label_parts(key))
+                labels[key] = f"{label} ({hint or 'app source'})"
+
+    _resolve_remaining_label_collisions(labels)
+    return labels
+
+
+def _bundle_row_sort_key(
+    key: str,
+    status: "BundleStatus",
+    display_names: dict[str, str],
+) -> tuple[str, int, str]:
+    """Order the Bundles table so a transitive row sits under its parent row.
+
+    Grouped by the *registered root* rather than the immediate includer:
+    ``digital-twin-universe-behavior`` is the truthful parent of the gitea
+    bundle, but it has no row of its own, so grouping on it would scatter the
+    child under a heading that is not there. The annotation still names the
+    real includer -- grouping and attribution answer different questions.
+    """
+    label = display_names.get(key, key)
+    root = getattr(status, "included_under", "") or ""
+    if root:
+        return (root.lower(), 1, label.lower())
+    return (label.lower(), 0, label.lower())
+
+
+def _result_display_names(results: dict[str, "BundleStatus"]) -> dict[str, str]:
+    """One safe label plan for report headings, progress, and completion."""
+    labels = _bundle_display_names(results)
+    for key, status in results.items():
+        if isinstance(status, DeclaredModuleStatus):
+            qualifier = "local" if local_source_path(key) is not None else labels[key]
+            labels[key] = f"{status.module_id} ({qualifier})"
+    _resolve_remaining_label_collisions(labels)
+    return labels
 
 
 def _extract_module_name_from_uri(source_uri: str) -> str:
@@ -113,6 +858,8 @@ def _collect_unified_modules(
     if bundle_results:
         for bundle_name, bundle_status in bundle_results.items():
             for source in bundle_status.sources:
+                if not source.source_uri:
+                    continue  # Owner-level diagnostics are not module sources.
                 # Skip any bundle repo (identified by normalized URI match)
                 if _normalize_git_url(source.source_uri) in bundle_source_uris:
                     continue
@@ -323,69 +1070,349 @@ async def _check_all_bundle_status() -> dict[str, "BundleStatus"]:
 
     from ..lib.bundle_loader.discovery import WELL_KNOWN_BUNDLES
 
-    discovery = AppBundleDiscovery()
-    registry = create_bundle_registry()
+    registry = BundleRegistry(home=get_amplifier_home(), persist=False)
+    discovery = AppBundleDiscovery(registry=registry)
+    settings = AppSettings()
+    bundle_overrides = settings.get_bundle_sources()
+    if bundle_overrides:
+        from ..lib.bundle_loader.prepare import _build_include_source_resolver
+
+        registry.set_include_source_resolver(
+            _build_include_source_resolver(bundle_overrides)
+        )
     cache_dir = get_amplifier_home() / "cache"
     git_handler = GitSourceHandler()
 
-    # Use cached root bundles for update checking (all roots, not filtered user list)
-    bundle_names = discovery.list_cached_root_bundles()
-    results: dict[str, BundleStatus] = {}
+    def _failed_bundle_status(
+        bundle_name: str, source_uri: str | None, error: Exception
+    ) -> BundleStatus:
+        """Keep a direct configured source visible when its status check fails."""
 
-    for bundle_name in bundle_names:
-        try:
-            # Get URI without loading (avoids download side effect)
-            uri = registry.find(bundle_name)
-            if not uri:
-                continue
-
-            # Check status directly from URI
-            parsed = parse_uri(uri)
-
-            # For file:// URIs (editable installs), check if this is a well-known
-            # bundle with a remote URI we can use for update checking
-            if parsed.is_file and bundle_name in WELL_KNOWN_BUNDLES:
-                well_known_info = WELL_KNOWN_BUNDLES[bundle_name]
-                remote_uri_value = well_known_info.get("remote")
-                if remote_uri_value and isinstance(remote_uri_value, str):
-                    # Use remote URI for status checking, but get local SHA from file path
-                    source_status = await _get_file_bundle_status(
-                        bundle_name, uri, remote_uri_value, git_handler, cache_dir
-                    )
-                    results[bundle_name] = BundleStatus(
-                        bundle_name=bundle_name,
-                        bundle_source=uri,
-                        sources=[source_status],
-                    )
-                    continue
-
-            if git_handler.can_handle(parsed):
-                source_status: SourceStatus = await git_handler.get_status(
-                    parsed, cache_dir
+        uri = source_uri or ""
+        safe_error = _check_failure_reason(error)
+        return BundleStatus(
+            bundle_name=bundle_name,
+            bundle_source=uri,
+            sources=[
+                SourceStatus(
+                    # The status has no update action, so keep the exact URI on
+                    # BundleStatus for identity but never render or retain a
+                    # malformed source's potentially private payload here.
+                    source_uri="",
+                    is_cached=False,
+                    has_update=None,
+                    error=safe_error,
                 )
-                results[bundle_name] = BundleStatus(
+            ],
+        )
+
+    async def _check_bundle_uri(bundle_name: str, uri: str) -> BundleStatus:
+        """Check one configured source without loading it."""
+        parsed = parse_uri(uri)
+
+        # For file:// URIs (editable installs), check if this is a well-known
+        # bundle with a remote URI we can use for update checking.
+        if parsed.is_file and bundle_name in WELL_KNOWN_BUNDLES:
+            well_known_info = WELL_KNOWN_BUNDLES[bundle_name]
+            remote_uri_value = well_known_info.get("remote")
+            if remote_uri_value and isinstance(remote_uri_value, str):
+                source_status = await _get_file_bundle_status(
+                    bundle_name, uri, remote_uri_value, git_handler, cache_dir
+                )
+                return BundleStatus(
                     bundle_name=bundle_name,
                     bundle_source=uri,
                     sources=[source_status],
                 )
-            else:
-                # Non-git bundles - report as unknown
-                results[bundle_name] = BundleStatus(
-                    bundle_name=bundle_name,
-                    bundle_source=uri,
-                    sources=[
-                        SourceStatus(
-                            source_uri=uri,
-                            is_cached=True,
-                            has_update=None,
-                            summary="Update checking not supported for this source type",
-                        )
-                    ],
+
+        if git_handler.can_handle(parsed):
+            source_status: SourceStatus = await git_handler.get_status(
+                parsed, cache_dir
+            )
+            return BundleStatus(
+                bundle_name=bundle_name,
+                bundle_source=uri,
+                sources=[source_status],
+            )
+
+        # Non-git bundles - report as unknown.
+        return BundleStatus(
+            bundle_name=bundle_name,
+            bundle_source=uri,
+            sources=[
+                SourceStatus(
+                    source_uri=uri,
+                    is_cached=True,
+                    has_update=None,
+                    summary="Update checking not supported for this source type",
                 )
-        except Exception:
-            continue  # Skip bundles that fail status check
+            ],
+        )
+
+    # Use cached root bundles for update checking (all roots, not filtered user list).
+    bundle_names = discovery.list_cached_root_bundles()
+    results: dict[str, BundleStatus] = {}
+    checked_uris: set[str] = set()
+    seeds: dict[str, str] = {}
+    root_discovery_failed = False
+
+    # list_cached_root_bundles() deliberately collapses repository report rows.
+    # Walk every registered root manifest separately, before that filtering;
+    # non-roots remain reachable only through includes or explicit app seeds.
+    try:
+        for name in registry.list_registered():
+            state = registry.get_state(name)
+            if state is not None and state.is_root is True and state.uri:
+                seeds[name] = state.uri
+    except Exception:  # noqa: BLE001 - unreadable root metadata must not sink the report
+        root_discovery_failed = True
+
+    for bundle_name in bundle_names:
+        try:
+            # Get URI without loading (avoids download side effect).
+            uri = registry.find(bundle_name)
+        except Exception as exc:
+            results[bundle_name] = _failed_bundle_status(bundle_name, None, exc)
+            continue
+        if not uri:
+            continue
+        seeds[bundle_name] = uri
+        checked_uris.add(uri)
+        try:
+            results[bundle_name] = await _check_bundle_uri(bundle_name, uri)
+        except Exception as exc:
+            results[bundle_name] = _failed_bundle_status(bundle_name, uri, exc)
+
+    # App bundles are configured source URIs rather than registry aliases, so
+    # the exact URI stays the result key: different refs are genuinely
+    # different update targets.
+    #
+    # Dedupe against the ROOT bundles checked above on the fragment-stripped
+    # URI, though. An app bundle added as
+    # `<repo>@main#subdirectory=behaviors/x.yaml` is the same repo at the same
+    # ref as the `<repo>@main` root bundle already checked, so one status check
+    # covers both and a second row is noise. That is the rule
+    # AppBundleDiscovery.list_cached_root_bundles() already applies to registry
+    # sub-bundles; app bundles arrive here without having passed through it,
+    # and an exact-string comparison can never match a fragment against a root
+    # that has none.
+    #
+    # Scoped to the root URIs deliberately: two app entries that share a repo
+    # are both things the user asked for by name, and stay independent.
+    root_bases = {_strip_uri_fragment(uri) for uri in checked_uris}
+    for configured_source in settings.get_app_bundles():
+        if (
+            not isinstance(configured_source, str)
+            or not configured_source.strip()
+            or not _is_valid_app_source(configured_source)
+        ):
+            invalid_key = _invalid_app_source_key(configured_source)
+            results[invalid_key] = _failed_bundle_status(
+                invalid_key, None, ValueError("invalid source")
+            )
+            continue
+        uri = configured_source
+        # A behavior in a root's repository can declare different modules even
+        # when its repository status row is redundant.
+        seeds.setdefault(uri, uri)
+        if uri in checked_uris or _strip_uri_fragment(uri) in root_bases:
+            continue
+        checked_uris.add(uri)
+        try:
+            results[uri] = await _check_bundle_uri(uri, uri)
+        except Exception as exc:
+            results[uri] = _failed_bundle_status(uri, uri, exc)
+
+    # Everything above enumerates sources somebody REGISTERED: registry roots
+    # and app-bundle settings entries. A bundle that reaches the active
+    # closure only through another bundle's `includes:` is in neither place,
+    # so its cache was never checked -- and because the loader never refreshes
+    # a cached @<branch> source on its own (foundation
+    # sources/git.py:697-709), the only thing that would ever move it is this
+    # command. Skipping it here is what let a transitively-included @main
+    # bundle sit indefinitely behind a green "All sources up to date".
+    results.update(
+        await _check_transitive_bundle_status(
+            set(seeds.values()), results, registry=registry
+        )
+    )
+
+    from ..utils.include_graph import collect_declared_module_sources
+
+    # Match runtime/config.py: general sources < module override < providers.
+    provider_sources = {
+        provider["module"]: provider["source"]
+        for provider in settings.get_provider_overrides()
+        if isinstance(provider, dict) and "module" in provider and "source" in provider
+    }
+    overrides = {
+        **settings.get_module_sources(),
+        **settings.get_source_overrides(),
+        **provider_sources,
+    }
+    labels = _bundle_display_names(seeds)
+    roots = {labels[key]: uri for key, uri in seeds.items()}
+    try:
+        declared, failures = await collect_declared_module_sources(
+            roots, registry=registry, cache_dir=cache_dir, overrides=overrides
+        )
+    except Exception:  # noqa: BLE001 - unreadable declarations must not sink the report
+        declared = {}
+        failures = {label: "Incomplete cached module discovery" for label in roots}
+    if root_discovery_failed:
+        failures.update({label: "Incomplete cached module discovery" for label in roots})
+
+    async def ensure_owner(uri: str, parent: str, root: str) -> BundleStatus:
+        owner_uri = _strip_uri_fragment(uri)
+        owner = next(
+            (
+                status
+                for status in results.values()
+                if _strip_uri_fragment(status.bundle_source or "") == owner_uri
+            ),
+            None,
+        )
+        if owner is None:
+            try:
+                owner = await _check_bundle_uri(owner_uri, owner_uri)
+            except Exception as exc:  # One bad owner must not hide independent actions.
+                owner = _failed_bundle_status(owner_uri, owner_uri, exc)
+            owner = TransitiveBundleStatus(
+                bundle_name=owner_uri,
+                bundle_source=owner_uri,
+                sources=owner.sources,
+                included_by=parent,
+                included_under=root,
+                is_pinned=any(source.is_pinned for source in owner.sources),
+            )
+            results[owner_uri] = owner
+        # An explicit Git module can also own this exact cache. Keep its
+        # selective dependency-install action instead of replacing it with a
+        # cache-only refresh, regardless of declaration order.
+        return owner
+
+    for uri, declaration in declared.items():
+        if declaration.embedded_in:
+            continue
+        try:
+            parsed = parse_uri(uri)
+            if git_handler.can_handle(parsed):
+                source_status = await git_handler.get_status(parsed, cache_dir)
+            else:
+                source_status = SourceStatus(
+                    source_uri=uri, is_cached=True, has_update=None
+                )
+        except Exception as exc:  # noqa: BLE001 - one bad source must not sink the report
+            source_status = SourceStatus(
+                source_uri=uri,
+                is_cached=False,
+                has_update=None,
+                error=_check_failure_reason(exc),
+            )
+        # Exact source identity, including ref, .git and subdirectory. A module
+        # row wins over a cache-only include row for the same exact source.
+        results[uri] = DeclaredModuleStatus(
+            bundle_name=declaration.module_id,
+            bundle_source=uri,
+            sources=[source_status],
+            module_id=declaration.module_id,
+            overridden_sources=declaration.overridden_sources,
+            included_by=declaration.declared_by,
+            included_under=declaration.root,
+            is_pinned=source_status.is_pinned,
+        )
+
+    # Decide embedded coverage after all explicit Git module actions exist.
+    # Otherwise declaration order can create a redundant cache-only refresh.
+    for declaration in declared.values():
+        if declaration.embedded_in:
+            await ensure_owner(
+                declaration.embedded_in, declaration.declared_by, declaration.root
+            )
+
+    for root, error in failures.items():
+        root_uri = roots[root]
+        owner = await ensure_owner(root_uri, root, root)
+        owner.sources.append(
+            SourceStatus(
+                source_uri="", is_cached=False, has_update=None, error=error
+            )
+        )
 
     return results
+
+
+async def _check_transitive_bundle_status(
+    checked_uris: set[str],
+    direct_results: dict[str, "BundleStatus"],
+    *,
+    registry: BundleRegistry | None = None,
+) -> dict[str, "BundleStatus"]:
+    """Status-check every git source reachable via ``includes:`` from *checked_uris*.
+
+    Never returns a row for a source already covered directly -- a repo the
+    user has registered is not "transitive", and two rows for one cache would
+    misreport which one carries the update.
+    """
+    from amplifier_foundation.paths.resolution import get_amplifier_home
+
+    from ..utils.include_graph import check_transitive_sources
+    from ..utils.include_graph import collect_transitive_git_sources
+
+    if not checked_uris:
+        return {}
+
+    cache_dir = get_amplifier_home() / "cache"
+    if registry is None:
+        registry = BundleRegistry(home=get_amplifier_home(), persist=False)
+        AppBundleDiscovery(registry=registry)
+    bundle_overrides = AppSettings().get_bundle_sources()
+    if bundle_overrides:
+        from ..lib.bundle_loader.prepare import _build_include_source_resolver
+
+        registry.set_include_source_resolver(
+            _build_include_source_resolver(bundle_overrides)
+        )
+
+    # Seed the walk with the label each direct row already displays, so a
+    # transitive row can name a parent the user can actually find in the table.
+    seeds = {
+        key: status.bundle_source
+        for key, status in direct_results.items()
+        if status.bundle_source
+    }
+
+    # Include seeds whose direct report row was deduplicated against a root.
+    seeds.update({uri: uri for uri in checked_uris if uri not in seeds.values()})
+    seed_labels = _bundle_display_names(seeds)
+    roots = {seed_labels[key]: uri for key, uri in seeds.items()}
+
+    known = {_strip_uri_fragment(uri) for uri in checked_uris}
+    known.update(
+        _strip_uri_fragment(s.bundle_source)
+        for s in direct_results.values()
+        if s.bundle_source
+    )
+
+    try:
+        found = await collect_transitive_git_sources(
+            roots, registry=registry, cache_dir=cache_dir, known_uris=known
+        )
+        statuses = await check_transitive_sources(found, cache_dir=cache_dir)
+    except Exception:
+        return {}  # A failed walk must not take the whole report down with it
+
+    return {
+        key: TransitiveBundleStatus(
+            bundle_name=key,
+            bundle_source=key,
+            sources=[entry.status],
+            included_by=entry.parent,
+            included_under=entry.root,
+            is_pinned=entry.is_pinned,
+        )
+        for key, entry in statuses.items()
+    }
 
 
 async def _get_file_bundle_status(
@@ -452,13 +1479,14 @@ async def _get_file_bundle_status(
 
     # Get remote SHA using the git handler
     remote_sha = None
+    remote_error: Exception | None = None
     try:
         remote_parsed = parse_uri(remote_uri)
         if git_handler.can_handle(remote_parsed):
             remote_status = await git_handler.get_status(remote_parsed, cache_dir)
             remote_sha = remote_status.remote_commit
-    except Exception:
-        pass  # Failed to get remote SHA, will show as unknown
+    except Exception as exc:
+        remote_error = exc
 
     # Determine if there's an update available
     has_update = None
@@ -469,14 +1497,17 @@ async def _get_file_bundle_status(
     if has_local_changes:
         summary = "Local editable install (with uncommitted changes)"
 
-    return SourceStatus(
+    status = SourceStatus(
         source_uri=file_uri,
         is_cached=True,
         has_update=has_update,
         cached_commit=local_sha,
         remote_commit=remote_sha,
         summary=summary,
+        error=str(remote_error) if remote_error else None,
     )
+    status._has_local_changes = has_local_changes
+    return status
 
 
 def _get_active_bundle_name() -> str | None:
@@ -496,14 +1527,17 @@ def _create_local_package_table(packages: list[dict], title: str) -> Table | Non
     table.add_column("Package", style="green")
     table.add_column("Version", style="dim", justify="right")
     table.add_column("SHA", style="dim", justify="right")
-    table.add_column("", width=1, justify="center")
+    table.add_column("Status", justify="center")
 
     for pkg in packages:
-        # Status: ◦ only if actual uncommitted changes, otherwise ✓
-        if pkg["has_changes"]:
-            status_symbol = Text("◦", style="cyan")
-        else:
-            status_symbol = Text("✓", style="green")
+        status_text = _report_state_text(
+            _revision_report_state(
+                pkg["sha"],
+                None,
+                has_local_changes=pkg["has_changes"],
+                checked=False,
+            )
+        )
 
         # SHA display: show SHA if available, "local" if local but no git, "-" otherwise
         if pkg["sha"]:
@@ -517,7 +1551,7 @@ def _create_local_package_table(packages: list[dict], title: str) -> Table | Non
             pkg["name"],
             Text(pkg["version"], style="dim"),
             sha_display,
-            status_symbol,
+            status_text,
         )
 
     return table
@@ -529,11 +1563,12 @@ def _show_concise_report(
     has_umbrella_updates: bool,
     umbrella_deps=None,
     bundle_results: dict[str, "BundleStatus"] | None = None,
+    bundle_plan: dict[str, SourceReportState] | None = None,
 ) -> None:
     """Show concise table format for all sources.
 
     Organized by type: Core → Application → Libraries → Modules → Collections → Bundles
-    Uses Rich Tables with status symbols: ✓ (up to date), ● (update available), ◦ (local changes)
+    Uses Rich Tables with plain-language statuses.
     """
     console.print()
 
@@ -544,7 +1579,7 @@ def _show_concise_report(
         table.add_column("Package", style="green")
         table.add_column("Local", style="dim", justify="right")
         table.add_column("Remote", style="dim", justify="right")
-        table.add_column("", width=1, justify="center")
+        table.add_column("Status", justify="center")
 
         for dep in sorted(umbrella_deps, key=lambda x: x["name"]):
             # Handle local installs specially - show path indicator
@@ -560,10 +1595,12 @@ def _show_concise_report(
                     name_display = f"{dep['name']} [dim]({path})[/dim]"
                 else:
                     name_display = f"{dep['name']} [dim](local)[/dim]"
-                # Local changes indicator
-                status_symbol = create_status_symbol(
-                    dep["local_sha"], dep["local_sha"], dep.get("has_changes", False)
-                )
+                status_text = _report_state_text(_revision_report_state(
+                    dep["local_sha"],
+                    dep.get("remote_sha"),
+                    has_local_changes=dep.get("has_changes", False),
+                    checked=False,
+                ))
                 remote_display = Text("-", style="dim")
             elif dep.get("display_type") == "version":
                 # PyPI package: show full version strings, not 7-char SHA truncation.
@@ -571,23 +1608,27 @@ def _show_concise_report(
                 name_display = dep["name"]
                 local_display = Text(dep["local_sha"] or "unknown", style="dim")
                 remote_display = Text(dep["remote_sha"] or "unknown", style="dim")
-                status_symbol = create_status_symbol(
-                    dep["local_sha"], dep["remote_sha"]
-                )
+                status_text = _report_state_text(_revision_report_state(
+                    dep["local_sha"],
+                    dep["remote_sha"],
+                    checked=dep.get("remote_sha") not in (None, "", "unknown"),
+                ))
             else:
                 # Standard git install - compare local vs remote
                 name_display = dep["name"]
                 local_display = create_sha_text(dep["local_sha"])
                 remote_display = create_sha_text(dep["remote_sha"])
-                status_symbol = create_status_symbol(
-                    dep["local_sha"], dep["remote_sha"]
-                )
+                status_text = _report_state_text(_revision_report_state(
+                    dep["local_sha"],
+                    dep["remote_sha"],
+                    checked=dep.get("remote_sha") not in (None, "", "unknown"),
+                ))
 
             table.add_row(
                 name_display,
                 local_display,
                 remote_display,
-                status_symbol,
+                status_text,
             )
 
         console.print(table)
@@ -604,13 +1645,16 @@ def _show_concise_report(
         table.add_column("Name", style="green")
         table.add_column("SHA", style="dim", justify="right")
         table.add_column("Path", style="dim")
-        table.add_column("", width=1, justify="center")
+        table.add_column("Status", justify="center")
 
         for status in sorted(report.local_file_sources, key=lambda x: x.name):
             has_local_changes = status.uncommitted_changes or status.unpushed_commits
-            status_symbol = create_status_symbol(
-                status.local_sha, status.local_sha, has_local_changes
-            )
+            status_text = _report_state_text(_revision_report_state(
+                status.local_sha,
+                status.remote_sha,
+                has_local_changes=has_local_changes,
+                checked=bool(status.has_remote and status.remote_sha),
+            ))
 
             # Truncate path for display
             path_str = str(status.path) if status.path else "-"
@@ -621,7 +1665,7 @@ def _show_concise_report(
                 status.name,
                 create_sha_text(status.local_sha),
                 Text(path_str, style="dim"),
-                status_symbol,
+                status_text,
             )
 
         console.print(table)
@@ -637,17 +1681,21 @@ def _show_concise_report(
         table.add_column("Name", style="green")
         table.add_column("Cached", style="dim", justify="right")
         table.add_column("Remote", style="dim", justify="right")
-        table.add_column("", width=1, justify="center")
+        table.add_column("Status", justify="center")
 
         for name in sorted(unified_modules.keys()):
             info = unified_modules[name]
-            status_symbol = create_status_symbol(info["cached_sha"], info["remote_sha"])
+            status_text = _report_state_text(_revision_report_state(
+                info["cached_sha"],
+                info["remote_sha"],
+                checked=info["remote_sha"] not in (None, "", "unknown"),
+            ))
 
             table.add_row(
                 name,
                 create_sha_text(info["cached_sha"]),
                 create_sha_text(info["remote_sha"]),
-                status_symbol,
+                status_text,
             )
 
         console.print(table)
@@ -657,13 +1705,27 @@ def _show_concise_report(
     if bundle_results:
         console.print()
         active_bundle = _get_active_bundle_name()
-        table = Table(title="Bundles", show_header=True, header_style="bold cyan")
+        title = (
+            "Bundles and Modules"
+            if any(
+                isinstance(status, DeclaredModuleStatus)
+                for status in bundle_results.values()
+            )
+            else "Bundles"
+        )
+        table = Table(title=title, show_header=True, header_style="bold cyan")
         table.add_column("Name", style="green")
         table.add_column("Cached", style="dim", justify="right")
         table.add_column("Remote", style="dim", justify="right")
-        table.add_column("", width=1, justify="center")
+        table.add_column("Status", justify="center")
 
-        for bundle_name in sorted(bundle_results.keys()):
+        display_names = _result_display_names(bundle_results)
+        bundle_plan = bundle_plan or _bundle_report_plan(bundle_results)
+
+        for bundle_name in sorted(
+            bundle_results.keys(),
+            key=lambda n: _bundle_row_sort_key(n, bundle_results[n], display_names),
+        ):
             bundle_status = bundle_results[bundle_name]
             # Get the bundle repo's own SHA info from its sources
             repo_info = _get_bundle_repo_info(bundle_status)
@@ -676,41 +1738,42 @@ def _show_concise_report(
                 cached_sha = None
                 remote_sha = None
 
-            # Status symbol reflects aggregate bundle state (bundle repo + ALL module sources)
-            # not just the bundle repo's SHA - this makes status consistent with "Update X bundles" message
-            if bundle_status.has_updates:
-                status_symbol = Text("●", style="yellow")
-            else:
-                status_symbol = Text("✓", style="green")
+            status_text = _bundle_report_state_text(
+                bundle_status, bundle_plan[bundle_name]
+            )
 
             # Add "(active)" marker if this is the active bundle
-            display_name = bundle_name
+            display_name = escape_markup(display_names[bundle_name])
             if active_bundle and bundle_name == active_bundle:
-                display_name = f"{bundle_name} [green](active)[/green]"
+                display_name = f"{display_name} [green](active)[/green]"
+
+            # A transitive source has no registry entry and no settings entry
+            # of its own, so an unannotated row would look like something the
+            # user added and forgot. Indent it and name what pulls it in.
+            included_by = getattr(bundle_status, "included_by", "")
+            if included_by:
+                display_name = (
+                    f"  \u21b3 {display_name} "
+                    f"[dim](via {escape_markup(included_by)})[/dim]"
+                )
+
+            if getattr(bundle_status, "is_pinned", False):
+                # A pinned ref cannot move. "pinned" is the honest cell; a SHA
+                # here would imply an upstream comparison never made.
+                remote_cell: Any = Text("pinned", style="dim")
+            else:
+                remote_cell = create_sha_text(remote_sha)
 
             table.add_row(
                 display_name,
                 create_sha_text(cached_sha),
-                create_sha_text(remote_sha),
-                status_symbol,
+                remote_cell,
+                status_text,
             )
 
         console.print(table)
 
     console.print()
-    print_legend()
-
-    # Determine if there are bundle updates
-    has_bundle_updates = bundle_results and any(
-        s.has_updates for s in bundle_results.values()
-    )
-
-    if not check_only and (
-        report.has_updates or has_umbrella_updates or has_bundle_updates
-    ):
-        console.print()
-        console.print("Run [cyan]amplifier update[/cyan] to install")
-
 
 def _print_verbose_item(
     name: str,
@@ -721,6 +1784,7 @@ def _print_verbose_item(
     local_path: str | None = None,
     remote_url: str | None = None,
     ref: str | None = None,
+    status_text: Text | None = None,
 ) -> None:
     """Print a single item in verbose multi-line format."""
     # Header line: name + status
@@ -728,6 +1792,9 @@ def _print_verbose_item(
     header.append(name, style="green bold")
     header.append(" ")
     header.append(status_symbol)
+    if status_text:
+        header.append("  ")
+        header.append(status_text)
     if version:
         header.append(f"  v{version}", style="dim")
     console.print(header)
@@ -762,6 +1829,7 @@ def _show_verbose_report(
     check_only: bool,
     umbrella_deps=None,
     bundle_results: dict[str, "BundleStatus"] | None = None,
+    bundle_plan: dict[str, SourceReportState] | None = None,
 ) -> None:
     """Show detailed multi-line format for each source (no truncation)."""
 
@@ -775,9 +1843,12 @@ def _show_verbose_report(
         for dep in sorted(umbrella_deps, key=lambda x: x["name"]):
             # Handle local installs specially
             if dep.get("is_local"):
-                status_symbol = create_status_symbol(
-                    dep["local_sha"], dep["local_sha"], dep.get("has_changes", False)
-                )
+                status_symbol = _report_state_text(_revision_report_state(
+                    dep["local_sha"],
+                    dep.get("remote_sha"),
+                    has_local_changes=dep.get("has_changes", False),
+                    checked=False,
+                ))
                 _print_verbose_item(
                     name=dep["name"],
                     status_symbol=status_symbol,
@@ -785,9 +1856,11 @@ def _show_verbose_report(
                     local_path=dep.get("path"),
                 )
             else:
-                status_symbol = create_status_symbol(
-                    dep["local_sha"], dep["remote_sha"]
-                )
+                status_symbol = _report_state_text(_revision_report_state(
+                    dep["local_sha"],
+                    dep["remote_sha"],
+                    checked=dep.get("remote_sha") not in (None, "", "unknown"),
+                ))
                 _print_verbose_item(
                     name=dep["name"],
                     status_symbol=status_symbol,
@@ -822,6 +1895,7 @@ def _show_verbose_report(
             "remote_sha": status.remote_sha if status.has_remote else None,
             "remote_url": None,
             "ref": None,
+            "checked": bool(status.has_remote and status.remote_sha),
         }
 
     # Merge/add cached git sources
@@ -833,6 +1907,11 @@ def _show_verbose_report(
                 status.url if hasattr(status, "url") else None
             )
             modules_by_name[status.name]["ref"] = status.ref
+            modules_by_name[status.name]["checked"] = status.remote_sha not in (
+                None,
+                "",
+                "unknown",
+            )
         else:
             # Add new entry
             modules_by_name[status.name] = {
@@ -843,6 +1922,7 @@ def _show_verbose_report(
                 "remote_sha": status.remote_sha,
                 "remote_url": status.url if hasattr(status, "url") else None,
                 "ref": status.ref,
+                "checked": status.remote_sha not in (None, "", "unknown"),
             }
 
     if modules_by_name:
@@ -850,9 +1930,12 @@ def _show_verbose_report(
         console.print()
 
         for mod in sorted(modules_by_name.values(), key=lambda x: x["name"]):
-            status_symbol = create_status_symbol(
-                mod["local_sha"], mod["remote_sha"], mod["has_local_changes"]
-            )
+            status_symbol = _report_state_text(_revision_report_state(
+                mod["local_sha"],
+                mod["remote_sha"],
+                has_local_changes=mod["has_local_changes"],
+                checked=mod["checked"],
+            ))
             _print_verbose_item(
                 name=mod["name"],
                 status_symbol=status_symbol,
@@ -867,17 +1950,35 @@ def _show_verbose_report(
     # === BUNDLES ===
     if bundle_results:
         active_bundle = _get_active_bundle_name()
-        for bundle_name in sorted(bundle_results.keys()):
+        display_names = _result_display_names(bundle_results)
+        bundle_plan = bundle_plan or _bundle_report_plan(bundle_results)
+        for bundle_name in sorted(
+            bundle_results.keys(),
+            key=lambda n: _bundle_row_sort_key(n, bundle_results[n], display_names),
+        ):
             status = bundle_results[bundle_name]
-            if status.sources:
+            if status.sources is not None:
                 # Add "(active)" marker if this is the active bundle
                 title_suffix = " (active)" if bundle_name == active_bundle else ""
+                included_by = getattr(status, "included_by", "")
+                if included_by:
+                    title_suffix += f" (via {included_by})"
+                heading = (
+                    "Module" if isinstance(status, DeclaredModuleStatus) else "Bundle"
+                )
+                display_name = escape_markup(display_names[bundle_name])
                 console.print(
-                    f"[bold cyan]Bundle: {bundle_name}{title_suffix}[/bold cyan]"
+                    f"[bold cyan]{heading}: {display_name}"
+                    f"{title_suffix}[/bold cyan]"
+                )
+                console.print(
+                    _bundle_report_state_text(status, bundle_plan[bundle_name])
                 )
                 console.print()
 
                 for source in sorted(status.sources, key=lambda x: x.source_uri):
+                    if not source.source_uri:
+                        continue  # Owner already shows this diagnostic.
                     # Extract module name from source URI for cleaner display
                     source_name = source.source_uri
                     if "/" in source_name:
@@ -888,20 +1989,33 @@ def _show_verbose_report(
                         elif "@" in source_name:
                             source_name = source_name.split("@")[0]
 
-                    status_symbol = create_status_symbol(
-                        source.cached_commit, source.remote_commit
+                    if isinstance(status, DeclaredModuleStatus):
+                        source_name = status.module_id
+                    source_state = _classify_source_status(
+                        source,
+                        has_local_changes=bool(
+                            getattr(source, "_has_local_changes", False)
+                        ),
                     )
                     _print_verbose_item(
                         name=source_name,
-                        status_symbol=status_symbol,
+                        status_symbol=_source_report_state_text(source, source_state),
                         local_sha=source.cached_commit,
                         remote_sha=source.remote_commit,
-                        remote_url=source.source_uri,
+                        local_path=(
+                            source.source_uri
+                            if source.source_uri.startswith("file://")
+                            and not isinstance(status, DeclaredModuleStatus)
+                            else None
+                        ),
+                        remote_url=(
+                            None
+                            if source.source_uri.startswith("file://")
+                            or isinstance(status, DeclaredModuleStatus)
+                            else source.source_uri
+                        ),
                     )
                     console.print()
-
-    print_legend()
-
 
 def _format_update_progress(name: str, phase: str) -> str:
     """Format an update progress callback into a human-readable label for the spinner.
@@ -952,11 +2066,10 @@ def _refresh_skills_cache(console: Console) -> None:
     import shutil
     import subprocess
     from datetime import datetime
-    from pathlib import Path
 
     _logger = logging.getLogger(__name__)
 
-    skills_cache_dir = Path.home() / ".amplifier" / "cache" / "skills"
+    skills_cache_dir = get_amplifier_home() / "cache" / "skills"
     if not skills_cache_dir.exists():
         return
 
@@ -1026,9 +2139,8 @@ def _refresh_skills_cache(console: Console) -> None:
                     "git_url": git_url,
                     "type": "skills",
                 }
-                (cached_repo / ".amplifier_cache_meta.json").write_text(
-                    json.dumps(new_meta, indent=2)
-                )
+                # Atomic: see utils/atomic_write.py.
+                atomic_write_json(cached_repo / ".amplifier_cache_meta.json", new_meta)
                 refreshed += 1
                 console.print(
                     f"    [green]\u2713[/green] Updated ({cached_commit[:8]} \u2192 {new_sha[:8]})"
@@ -1044,6 +2156,80 @@ def _refresh_skills_cache(console: Console) -> None:
         console.print(f"  Skills: {refreshed} cache(s) refreshed")
 
 
+def _deduplicate_declared_module_caches(
+    report, bundle_results: dict[str, _BundleStatus]
+) -> None:
+    """Let declared module and recovered owner actions own legacy refreshes.
+
+    Cache identity comes from Foundation's URL + ref key, never the displayed
+    module name. Legacy root-only entries cannot describe subdirectory installs.
+    """
+    from amplifier_foundation.paths.resolution import parse_uri
+    from amplifier_foundation.sources.git import GitSourceHandler
+
+    handler = GitSourceHandler()
+    cache_dir = get_amplifier_home() / "cache"
+    selected: dict[Path, set[str]] = {}
+    overridden: dict[Path, set[str]] = {}
+    effective_caches: set[Path] = set()
+
+    def cache_key(uri: str) -> Path | None:
+        try:
+            parsed = parse_uri(uri)
+            if handler.can_handle(parsed):
+                return handler._get_cache_path(parsed, cache_dir)
+        except (ValueError, TypeError, OSError):
+            # Failed checks remain visible; they are not legacy targets.
+            return None
+        return None
+
+    for status in bundle_results.values():
+        if not isinstance(status, TransitiveBundleStatus):
+            continue
+        if isinstance(status, DeclaredModuleStatus):
+            for original in status.overridden_sources:
+                key = cache_key(original)
+                if key is not None:
+                    overridden.setdefault(key, set()).add(original)
+        uri = status.bundle_source
+        if not uri:
+            continue
+        key = cache_key(uri)
+        if key is not None:
+            effective_caches.add(key)
+            if status.has_updates:
+                selected.setdefault(key, set()).add(uri)
+
+    # A replaced source is not an active module target. Do not let an old
+    # root-only cache scan refresh it behind a local (or different remote)
+    # override, unless another declaration still uses that cache.
+    for key, uris in overridden.items():
+        if key not in effective_caches:
+            selected.setdefault(key, set()).update(uris)
+
+    remaining = []
+    for status in report.cached_git_sources:
+        if not status.url:
+            remaining.append(status)
+            continue
+        try:
+            uri = status.url
+            if not uri.startswith(("git+", "git://")):
+                uri = f"git+{uri}"
+            parsed = parse_uri(uri)
+            if status.ref:
+                parsed = replace(parsed, ref=status.ref)
+            matches = selected.get(handler._get_cache_path(parsed, cache_dir), set())
+            if matches and (not parsed.subpath or uri in matches):
+                continue
+        except (ValueError, TypeError, OSError):
+            # An unrecognized legacy source is not ours to discard.
+            remaining.append(status)
+            continue
+        remaining.append(status)
+    report.cached_git_sources = remaining
+
+
 @click.command()
 @click.option("--check-only", is_flag=True, help="Check for updates without installing")
 @click.option("--yes", "-y", is_flag=True, help="Skip confirmations")
@@ -1057,7 +2243,7 @@ def update(check_only: bool, yes: bool, force: bool, verbose: bool):
     Checks all sources (local files and cached git) and executes updates.
     """
     # Check for updates with status messages
-    if force:
+    if force and not check_only:
         console.print("Force update mode...")
         # Clear regenerable cache so everything is fetched fresh
         from ..utils.cache_management import clear_all_regenerable
@@ -1115,6 +2301,9 @@ def update(check_only: bool, yes: bool, force: bool, verbose: bool):
     if not force:
         console.print("  Checking bundles...")
     bundle_results = asyncio.run(_check_all_bundle_status())
+    _deduplicate_declared_module_caches(report, bundle_results)
+    bundle_plan = _bundle_report_plan(bundle_results)
+    bundle_labels = _result_display_names(bundle_results)
     has_bundle_updates = (
         any(s.has_updates for s in bundle_results.values()) if bundle_results else False
     )
@@ -1140,6 +2329,7 @@ def update(check_only: bool, yes: bool, force: bool, verbose: bool):
             check_only,
             umbrella_deps=umbrella_deps,
             bundle_results=bundle_results,
+            bundle_plan=bundle_plan,
         )
     else:
         _show_concise_report(
@@ -1148,6 +2338,7 @@ def update(check_only: bool, yes: bool, force: bool, verbose: bool):
             has_umbrella_updates,
             umbrella_deps=umbrella_deps,
             bundle_results=bundle_results,
+            bundle_plan=bundle_plan,
         )
 
     # Check if anything actually needs updating
@@ -1160,12 +2351,33 @@ def update(check_only: bool, yes: bool, force: bool, verbose: bool):
 
     # Exit early if nothing to update
     if nothing_to_update:
-        console.print("[green]✓ All sources up to date[/green]")
+        unchecked, local_changes, pinned = _unconfirmed_source_counts(
+            report, bundle_results, umbrella_deps
+        )
+        if unchecked:
+            console.print(
+                f"[dim]No confirmed updates; {unchecked} source"
+                f"{'s' if unchecked != 1 else ''} could not be checked[/dim]"
+            )
+        elif local_changes:
+            console.print(
+                f"[dim]No confirmed updates; {local_changes} source"
+                f"{'s' if local_changes != 1 else ''} "
+                f"{'have' if local_changes != 1 else 'has'} local changes[/dim]"
+            )
+        elif pinned:
+            console.print(
+                f"[dim]No confirmed updates; {pinned} pinned source"
+                f"{'s' if pinned != 1 else ''} "
+                f"{'were' if pinned != 1 else 'was'} not checked[/dim]"
+            )
+        else:
+            console.print("[green]✓ All sources up to date[/green]")
         return
 
     # Check-only mode (we know there ARE updates if we got here)
     if check_only:
-        console.print("\n[yellow]Updates available:[/yellow]")
+        console.print("\n[yellow]Available actions:[/yellow]")
         if has_umbrella_updates:
             console.print("  • Amplifier (umbrella dependencies have updates)")
         if report.has_updates:
@@ -1174,7 +2386,10 @@ def update(check_only: bool, yes: bool, force: bool, verbose: bool):
             bundles_with_updates = [
                 name for name, status in bundle_results.items() if status.has_updates
             ]
-            console.print(f"  • {len(bundles_with_updates)} bundle(s)")
+            for line in _bundle_action_lines(
+                bundles_with_updates, bundle_plan, bundle_results
+            ):
+                console.print(f"  • {line}")
         console.print("\nRun [cyan]amplifier update[/cyan] to install")
         return
 
@@ -1195,8 +2410,10 @@ def update(check_only: bool, yes: bool, force: bool, verbose: bool):
                 f"  • Update {count} cached module{'s' if count != 1 else ''}"
             )
         if bundles_with_updates:
-            count = len(bundles_with_updates)
-            console.print(f"  • Update {count} bundle{'s' if count != 1 else ''}")
+            for line in _bundle_action_lines(
+                bundles_with_updates, bundle_plan, bundle_results
+            ):
+                console.print(f"  • {line}")
         if has_umbrella_updates:
             console.print(
                 "  • Update Amplifier to latest version (dependencies have updates)"
@@ -1219,7 +2436,7 @@ def update(check_only: bool, yes: bool, force: bool, verbose: bool):
 
     def _on_update_progress(name: str, phase: str) -> None:
         label = _format_update_progress(name, phase)
-        spinner.update(f"[dim]{label}[/dim]")
+        spinner.update(f"[dim]{escape_markup(label)}[/dim]")
 
     try:
         result = asyncio.run(
@@ -1235,19 +2452,86 @@ def update(check_only: bool, yes: bool, force: bool, verbose: bool):
         bundle_updated: list[str] = []
         bundle_failed: list[str] = []
         bundle_errors: dict[str, str] = {}
+        for name, status in bundle_results.items():
+            if not isinstance(status, DeclaredModuleStatus):
+                continue
+            errors = {
+                _check_failure_reason(source.error)
+                for source in status.sources
+                if source.error
+            }
+            if errors:
+                bundle_failed.append(name)
+                bundle_errors[name] = ", ".join(sorted(errors))
 
         if has_bundle_updates:
+            from amplifier_foundation import load_bundle
             from amplifier_foundation import update_bundle
 
-            registry = create_bundle_registry()
             bundles_to_update = [
                 name for name, status in bundle_results.items() if status.has_updates
             ]
+            # Progress lines are read by a human; the key stays the URI because
+            # bundle_source below has to round-trip into update_bundle.
+            update_labels = bundle_labels
+
+            from amplifier_foundation.paths.resolution import get_amplifier_home
+
+            from ..utils.include_graph import refresh_transitive_source
+
+            transitive_cache_dir = get_amplifier_home() / "cache"
 
             for bundle_name in bundles_to_update:
                 try:
-                    _on_update_progress(bundle_name, "updating_bundle")
-                    loaded = asyncio.run(registry.load(bundle_name))
+                    bundle_status_obj = bundle_results[bundle_name]
+                    _on_update_progress(
+                        update_labels[bundle_name],
+                        "updating"
+                        if isinstance(bundle_status_obj, DeclaredModuleStatus)
+                        else "updating_bundle",
+                    )
+                    source_uri = bundle_status_obj.bundle_source
+
+                    if isinstance(bundle_status_obj, DeclaredModuleStatus):
+                        from amplifier_foundation import Bundle
+
+                        source_only = Bundle(
+                            name=bundle_status_obj.module_id,
+                            tools=[
+                                {
+                                    "module": bundle_status_obj.module_id,
+                                    "source": source_uri,
+                                }
+                            ],
+                        )
+                        asyncio.run(
+                            update_bundle(
+                                source_only,
+                                cache_dir=transitive_cache_dir,
+                                selective=[source_uri],
+                                install_deps=True,
+                            )
+                        )
+                        bundle_updated.append(bundle_name)
+                        continue
+
+                    # A transitive source is a cache, not a bundle we compose
+                    # here: load_bundle() would resolve and re-register a
+                    # bundle nobody asked for. Refresh the cache with the same
+                    # GitSourceHandler.update() a direct refresh bottoms out
+                    # in -- same mechanism, none of the extra machinery.
+                    if getattr(bundle_status_obj, "included_by", "") and source_uri:
+                        asyncio.run(
+                            refresh_transitive_source(
+                                source_uri, cache_dir=transitive_cache_dir
+                            )
+                        )
+                        bundle_updated.append(bundle_name)
+                        continue
+                    # Intentional: check_all_sources(include_all_cached=True) handles
+                    # cached modules separately. Load only the root bundle here to
+                    # prevent redundant include/module refreshes and write amplification.
+                    loaded = asyncio.run(load_bundle(source_uri, auto_include=False))
                     if isinstance(loaded, dict):
                         bundle_errors[bundle_name] = "Expected single bundle, got dict"
                         bundle_failed.append(bundle_name)
@@ -1255,11 +2539,15 @@ def update(check_only: bool, yes: bool, force: bool, verbose: bool):
                     bundle_obj = loaded
 
                     # Refresh bundle sources
-                    _on_update_progress(bundle_name, "refreshing_bundle")
-                    asyncio.run(update_bundle(bundle_obj))
+                    _on_update_progress(update_labels[bundle_name], "refreshing_bundle")
+                    asyncio.run(update_bundle(bundle_obj, selective=[source_uri]))
                     bundle_updated.append(bundle_name)
                 except Exception as exc:
-                    bundle_errors[bundle_name] = str(exc)
+                    bundle_errors[bundle_name] = (
+                        _check_failure_reason(exc)
+                        if isinstance(bundle_results[bundle_name], DeclaredModuleStatus)
+                        else str(exc)
+                    )
                     bundle_failed.append(bundle_name)
 
         # Refresh any stale skills caches
@@ -1273,27 +2561,64 @@ def update(check_only: bool, yes: bool, force: bool, verbose: bool):
     # Determine overall success including bundles
     overall_success = result.success and not bundle_failed
     if overall_success:
-        console.print("[green]✓ Update complete[/green]")
+        if result.staged:
+            console.print("[yellow]→ Update staged[/yellow]")
+        else:
+            console.print("[green]✓ Update complete[/green]")
         for item in result.updated:
             console.print(f"  [green]✓[/green] {item}")
+        for item in result.staged:
+            console.print(f"  [yellow]→[/yellow] {item} [dim](staged)[/dim]")
         for bundle_name in bundle_updated:
-            console.print(f"  [green]✓[/green] Bundle: {bundle_name}")
+            kind = (
+                "module"
+                if isinstance(bundle_results[bundle_name], DeclaredModuleStatus)
+                else "bundle"
+            )
+            console.print(
+                f"  [green]✓[/green] "
+                f"{_bundle_completion_verb(bundle_plan.get(bundle_name))} {kind}: "
+                f"{escape_markup(bundle_labels[bundle_name])}"
+            )
         for msg in result.messages:
             console.print(f"  {msg}")
     else:
-        console.print("[yellow]⚠ Update completed with errors[/yellow]")
+        if result.staged:
+            console.print("[yellow]⚠ Update staged with errors[/yellow]")
+        else:
+            console.print("[yellow]⚠ Update completed with errors[/yellow]")
         for item in result.updated:
             console.print(f"  [green]✓[/green] {item}")
+        for item in result.staged:
+            console.print(f"  [yellow]→[/yellow] {item} [dim](staged)[/dim]")
         for bundle_name in bundle_updated:
-            console.print(f"  [green]✓[/green] Bundle: {bundle_name}")
+            kind = (
+                "module"
+                if isinstance(bundle_results[bundle_name], DeclaredModuleStatus)
+                else "bundle"
+            )
+            console.print(
+                f"  [green]✓[/green] "
+                f"{_bundle_completion_verb(bundle_plan.get(bundle_name))} {kind}: "
+                f"{escape_markup(bundle_labels[bundle_name])}"
+            )
         for item in result.failed:
             error = result.errors.get(item, "Unknown error")
             console.print(f"  [red]✗[/red] {item}: {escape_markup(error)}")
         for bundle_name in bundle_failed:
             error = bundle_errors.get(bundle_name, "Unknown error")
-            console.print(
-                f"  [red]✗[/red] Bundle: {bundle_name}: {escape_markup(error)}"
+            kind = (
+                "module"
+                if isinstance(bundle_results[bundle_name], DeclaredModuleStatus)
+                else "bundle"
             )
+            console.print(
+                f"  [red]✗[/red] "
+                f"{_bundle_failure_verb(bundle_plan.get(bundle_name))} {kind}: "
+                f"{escape_markup(bundle_labels[bundle_name])}: {escape_markup(error)}"
+            )
+        for msg in result.messages:
+            console.print(f"  {msg}")
 
     # Update last check timestamp
     from datetime import datetime

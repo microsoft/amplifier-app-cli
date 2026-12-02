@@ -11,6 +11,9 @@ from pathlib import Path
 
 import httpx
 
+from amplifier_foundation.paths.resolution import get_amplifier_home
+from .atomic_write import atomic_write_json
+from .atomic_write import atomic_write_text
 from .source_status import UpdateReport
 from .source_status import check_all_sources
 
@@ -22,8 +25,8 @@ UPDATE_CHECK_INTERVAL = 86400
 UPDATE_CACHE_TTL = 3600
 
 # Cache file locations
-UPDATE_CHECK_FILE = Path.home() / ".amplifier" / ".last_update_check"
-UPDATE_CACHE_FILE = Path.home() / ".amplifier" / ".update_cache.json"
+UPDATE_CHECK_FILE = get_amplifier_home() / ".last_update_check"
+UPDATE_CACHE_FILE = get_amplifier_home() / ".update_cache.json"
 
 
 async def check_updates(include_all_cached: bool = False) -> UpdateReport:
@@ -107,16 +110,18 @@ def _should_check_update() -> bool:
 
 
 def _mark_checked():
-    """Record that we checked for updates."""
-    UPDATE_CHECK_FILE.parent.mkdir(parents=True, exist_ok=True)
-    UPDATE_CHECK_FILE.write_text(str(time.time()), encoding="utf-8")
+    """Record that we checked for updates.
+
+    Atomic: every starting session on the host reads this, and a torn read
+    here is parsed as "never checked" (see ``_should_check_update``).
+    """
+    atomic_write_text(UPDATE_CHECK_FILE, str(time.time()))
 
 
 def _save_cached_result(report: UpdateReport):
     """Cache update report."""
     from dataclasses import asdict
 
-    UPDATE_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
     cache = {
         "cached_at": time.time(),
         "report": {
@@ -124,7 +129,9 @@ def _save_cached_result(report: UpdateReport):
             "cached_git_sources": [asdict(s) for s in report.cached_git_sources],
         },
     }
-    UPDATE_CACHE_FILE.write_text(json.dumps(cache, indent=2, default=str), encoding="utf-8")
+    # Atomic: a concurrently-starting session reading a half-written cache
+    # would fail to parse it as JSON.
+    atomic_write_json(UPDATE_CACHE_FILE, cache)
 
 
 def _load_cached_result() -> UpdateReport | None:

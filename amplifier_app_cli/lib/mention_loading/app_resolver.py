@@ -10,9 +10,11 @@ Per KERNEL_PHILOSOPHY: Foundation provides mechanism, app provides policy.
 from __future__ import annotations
 
 import logging
+from copy import copy
 from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import Protocol
+from amplifier_foundation.paths.resolution import get_amplifier_home
 
 if TYPE_CHECKING:
     from amplifier_foundation.mentions.resolver import BaseMentionResolver
@@ -125,13 +127,19 @@ class AppMentionResolver:
         # === RELATIVE PATHS ===
         return self._resolve_relative(mention)
 
+    def resolve_relative(self, mention: str, relative_to: Path) -> Path | None:
+        """Scope local paths for one load without changing shortcut roots/state."""
+        scoped = copy(self)
+        scoped.relative_to = relative_to
+        return scoped.resolve(mention)
+
     def _resolve_user(self, mention: str) -> Path | None:
         """Resolve @user:path → ~/.amplifier/{path}."""
         path = mention[6:]  # Remove "@user:"
         if not path:
             return None
 
-        user_path = Path.home() / ".amplifier" / path
+        user_path = get_amplifier_home() / path
         if user_path.exists():
             logger.debug(f"User shortcut resolved: {mention} -> {user_path}")
             return user_path.resolve()

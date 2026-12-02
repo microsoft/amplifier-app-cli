@@ -11,22 +11,51 @@ dependencies = [
     "rich>=13.0.0",
     "pygments>=2.13.0",
     "pydantic>=2.0.0",
-    "amplifier-core>=1.0.10",
-    "amplifier-foundation",
+    "amplifier-core>=1.5.3",
+    # Tool installs consume published metadata, not this repository's uv.lock.
+    # Preserve canonical session media references when saving existing chats.
+    "amplifier-foundation @ git+https://github.com/microsoft/amplifier-foundation@896f0380fc71d75f08a6ae0fac4f5e8686cd2ad9",
     "pyyaml>=6.0.3",
     "prompt-toolkit>=3.0.52",
     "httpx[socks]>=0.28.1",
+    # The TLS concurrency shim runs at CLI import, before provider activation.
+    "truststore>=0.10",
     "packaging>=24.0",
+    "filelock>=3.29.6",
 ]
 
 [project.scripts]
-amplifier = "amplifier_app_cli.main:main"
+amplifier = "amplifier_app_cli.__main__:main"
 
 [tool.uv]
 package = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["amplifier_app_cli"]
+
+# Ship the repo-root bundle overlay (bundle.md + behaviors/ + agents/ +
+# context/ + docs/) inside the wheel.
+#
+# Sibling repos (amplifier, amplifier-core, amplifier-foundation) put these
+# dirs at their repo root too, but they are CLONED into ~/.amplifier/cache,
+# so their whole tree is on disk at runtime. This repo is installed with
+# `uv tool install` -- only the wheel ships -- so without this block the
+# overlay would reach a dev checkout and nobody else.
+#
+# docs/ is included because agents/cli-expert.md @-mentions it; the repo root
+# stays the single source of truth and the wheel carries a copy.
+#
+# Targets are under `_bundle/` INSIDE the package deliberately. Targeting
+# `amplifier_app_cli/agents` would create a directory with no __init__.py
+# that shadows the real package namespace and breaks `import amplifier_app_cli`
+# in built wheels (see foundation BUNDLE_GUIDE.md, "force-include Shadowing
+# Python Namespace"). Resolution lives in runtime/config.py.
+[tool.hatch.build.targets.wheel.force-include]
+"bundle.md" = "amplifier_app_cli/_bundle/bundle.md"
+"behaviors" = "amplifier_app_cli/_bundle/behaviors"
+"agents" = "amplifier_app_cli/_bundle/agents"
+"context" = "amplifier_app_cli/_bundle/context"
+"docs" = "amplifier_app_cli/_bundle/docs"
 
 [tool.hatch.metadata]
 allow-direct-references = true
@@ -36,13 +65,20 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [dependency-groups]
-dev = ["pytest>=8.4.2", "pytest-asyncio>=0.24.0"]
+dev = [
+    "pytest>=9.0.3",
+    "pytest-asyncio>=0.24.0",
+    # Real context used by the repair/save/resume regression, not a runtime default.
+    "amplifier-module-context-simple @ git+https://github.com/microsoft/amplifier-module-context-simple@main",
+]
 
 [tool.uv.sources]
-amplifier-foundation = { git = "https://github.com/microsoft/amplifier-foundation", branch = "main" }
+amplifier-foundation = { git = "https://github.com/microsoft/amplifier-foundation", rev = "896f0380fc71d75f08a6ae0fac4f5e8686cd2ad9" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "--import-mode=importlib"
+addopts = "--import-mode=importlib -m \"not integration\""
 asyncio_mode = "strict"
-
+markers = [
+    "integration: marks tests that fork a real pty child process and probe real termios state (deselected by default; run with '-m integration')",
+]

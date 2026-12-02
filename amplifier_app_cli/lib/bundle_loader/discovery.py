@@ -20,6 +20,7 @@ import logging
 from pathlib import Path
 
 from amplifier_foundation import BundleRegistry
+from amplifier_foundation.paths.resolution import get_amplifier_home
 
 
 logger = logging.getLogger(__name__)
@@ -27,6 +28,8 @@ logger = logging.getLogger(__name__)
 # ===========================================================================
 # WELL-KNOWN BUNDLES (APP-LAYER POLICY)
 # ===========================================================================
+DEFAULT_BUNDLE = "anchors-amp-dev"
+
 # Following the foundation-first pattern (see AGENTS.md "Foundation-First
 # Development Strategy"), these are bundles the CLI knows about by default.
 #
@@ -41,6 +44,18 @@ WELL_KNOWN_BUNDLES: dict[str, dict[str, str | bool]] = {
     "foundation": {
         "package": "amplifier_foundation",
         "remote": "git+https://github.com/microsoft/amplifier-foundation@main",
+        "show_in_list": False,  # Namespace resolution and legacy selections
+    },
+    # Lean principle-driven bundle, the canonical base for authoring new roots.
+    "anchors": {
+        "package": "",  # No Python package - bundle-only
+        "remote": "git+https://github.com/microsoft/amplifier-foundation@main#subdirectory=bundles/anchors/bundle.md",
+        "show_in_list": True,
+    },
+    # CLI default when no bundle is explicitly configured.
+    "anchors-amp-dev": {
+        "package": "",  # No Python package - bundle-only
+        "remote": "git+https://github.com/microsoft/amplifier-foundation@main#subdirectory=bundles/anchors-amp-dev/bundle.md",
         "show_in_list": True,
     },
     "recipes": {
@@ -57,13 +72,13 @@ WELL_KNOWN_BUNDLES: dict[str, dict[str, str | bool]] = {
     "exp-delegation": {
         "package": "",  # Experimental bundle in foundation/experiments/
         "remote": "git+https://github.com/microsoft/amplifier-foundation@main#subdirectory=experiments/delegation-only",
-        "show_in_list": True,
+        "show_in_list": False,  # Retained for legacy selections
     },
     # Amplifier ecosystem development bundle - multi-repo workflows, shadow environments
     "amplifier-dev": {
         "package": "",  # Bundle in foundation/bundles/
         "remote": "git+https://github.com/microsoft/amplifier-foundation@main#subdirectory=bundles/amplifier-dev.yaml",
-        "show_in_list": True,
+        "show_in_list": False,  # Retained for legacy selections
     },
     # Notification hooks - loaded dynamically via config.notifications settings
     # but registered here so `amplifier update` can track it
@@ -260,7 +275,7 @@ class AppBundleDiscovery:
             paths.append(project_bundles)
 
         # User
-        user_bundles = Path.home() / ".amplifier" / "bundles"
+        user_bundles = get_amplifier_home() / "bundles"
         if user_bundles.exists():
             paths.append(user_bundles)
 
@@ -440,7 +455,7 @@ class AppBundleDiscovery:
         """Get bundles that were explicitly requested by the user."""
         import json
 
-        registry_path = Path.home() / ".amplifier" / "registry.json"
+        registry_path = get_amplifier_home() / "registry.json"
         if not registry_path.exists():
             return set()
 
@@ -462,7 +477,7 @@ class AppBundleDiscovery:
         """Read ALL bundle names from persisted registry (no filtering)."""
         import json
 
-        registry_path = Path.home() / ".amplifier" / "registry.json"
+        registry_path = get_amplifier_home() / "registry.json"
         if not registry_path.exists():
             return []
 
@@ -549,7 +564,7 @@ class AppBundleDiscovery:
         #
         # URI priority for resolving a bundle's URI:
         #   registry data > user-added settings (added_bundles) > WELL_KNOWN_BUNDLES
-        registry_path = Path.home() / ".amplifier" / "registry.json"
+        registry_path = get_amplifier_home() / "registry.json"
         if registry_path.exists():
             try:
                 with open(registry_path, encoding="utf-8") as f:
@@ -633,7 +648,7 @@ class AppBundleDiscovery:
             )
 
         # Read persisted registry for dependencies and nested bundles
-        registry_path = Path.home() / ".amplifier" / "registry.json"
+        registry_path = get_amplifier_home() / "registry.json"
         if registry_path.exists():
             try:
                 with open(registry_path, encoding="utf-8") as f:
@@ -680,7 +695,7 @@ class AppBundleDiscovery:
         """
         import json
 
-        registry_path = Path.home() / ".amplifier" / "registry.json"
+        registry_path = get_amplifier_home() / "registry.json"
         if not registry_path.exists():
             return set(), set()
 

@@ -4,18 +4,497 @@ Implements sub-session creation with configuration inheritance and overlays.
 """
 
 import copy
+import inspect
 import logging
+import os
 import sys
+import time
 from pathlib import Path
+from typing import Any
 
 from amplifier_core import AmplifierSession
+from amplifier_core.utils.truncate import SENSITIVE_KEYS
 from amplifier_foundation import generate_sub_session_id
 from amplifier_foundation import bridge_child_cost
 from amplifier_foundation import RUNTIME_SKILL_OVERLAY_CAPABILITY
 
 from .agent_config import merge_configs
+from .image_policy import restrict_child_images
 
 logger = logging.getLogger(__name__)
+
+BASE_SYSTEM_PROMPT_BUILDER_CAPABILITY = "session.base_system_prompt_builder"
+BASE_SYSTEM_PROMPT_BUILDER_ERROR_CAPABILITY = (
+    "session.base_system_prompt_builder_error"
+)
+SYSTEM_PROMPT_SNAPSHOT_KEY = "base-prompt-snapshot"
+SYSTEM_PROMPT_SNAPSHOT_SCHEMA = 1
+
+
+def _prepared_bundle_has_system_prompt_source(prepared_bundle: Any) -> bool:
+    """Match foundation's factory-registration eligibility without rendering."""
+    bundle = getattr(prepared_bundle, "bundle", None)
+    return bool(
+        bundle
+        and (
+            getattr(bundle, "instruction", None)
+            or getattr(bundle, "context", None)
+            or getattr(bundle, "_pending_context", None)
+        )
+    )
+
+
+def register_base_system_prompt_builder(
+    session: "AmplifierSession", prepared_bundle: Any
+) -> None:
+    """Register a clean root-prompt builder without retaining parent context."""
+    if not _prepared_bundle_has_system_prompt_source(prepared_bundle):
+        return
+
+    if not callable(
+        getattr(prepared_bundle, "create_system_prompt_factory", None)
+    ):
+        session.coordinator.register_capability(
+            BASE_SYSTEM_PROMPT_BUILDER_ERROR_CAPABILITY,
+            "Self delegation requires amplifier-foundation with the public "
+            "PreparedBundle.create_system_prompt_factory API because this root "
+            "bundle has prompt sources. Upgrade amplifier-foundation, then start "
+            "a new self delegation.",
+        )
+        return
+
+    def build_for(target_session: "AmplifierSession"):
+        target_cwd = target_session.coordinator.get_capability("session.working_dir")
+        return prepared_bundle.create_system_prompt_factory(
+            target_session,
+            session_cwd=Path(target_cwd) if target_cwd else None,
+        )
+
+    session.coordinator.register_capability(
+        BASE_SYSTEM_PROMPT_BUILDER_CAPABILITY, build_for
+    )
+
+
+def _get_self_base_prompt_builder(parent_session: "AmplifierSession"):
+    """Return the safe builder or fail when a source-bearing root lacks its API."""
+    builder = parent_session.coordinator.get_capability(
+        BASE_SYSTEM_PROMPT_BUILDER_CAPABILITY
+    )
+    if callable(builder):
+        return builder
+
+    error = parent_session.coordinator.get_capability(
+        BASE_SYSTEM_PROMPT_BUILDER_ERROR_CAPABILITY
+    )
+    if error:
+        raise RuntimeError(str(error))
+    return None
+
+
+def _load_system_prompt_snapshot(metadata: dict[str, Any]) -> str:
+    """Return a valid persisted snapshot, never a guessed reconstruction."""
+    persisted_snapshot = metadata.get(SYSTEM_PROMPT_SNAPSHOT_KEY)
+    if (
+        isinstance(persisted_snapshot, dict)
+        and persisted_snapshot.get("schema") == SYSTEM_PROMPT_SNAPSHOT_SCHEMA
+        and isinstance(persisted_snapshot.get("content"), str)
+        and persisted_snapshot["content"]
+    ):
+        return persisted_snapshot["content"]
+    return ""
+
+
+def _register_frozen_base_system_prompt_builder(
+    session: "AmplifierSession", snapshot: str
+) -> None:
+    """Let nested self-delegation reuse an immutable resolved base prompt."""
+
+    def build_for(_target_session: "AmplifierSession"):
+        async def factory() -> str:
+            return snapshot
+
+        return factory
+
+    session.coordinator.register_capability(
+        BASE_SYSTEM_PROMPT_BUILDER_CAPABILITY, build_for
+    )
+
+
+async def _install_frozen_system_prompt(context: Any, snapshot: str) -> bool:
+    """Install a frozen base prompt without importing any parent factory."""
+    if not snapshot:
+        return False
+    if hasattr(context, "set_system_prompt_factory"):
+        async def factory() -> str:
+            return snapshot
+
+        await context.set_system_prompt_factory(factory)
+        return True
+    if hasattr(context, "add_message"):
+        await context.add_message({"role": "system", "content": snapshot})
+        return True
+    return False
+
+
+async def _expand_system_instruction(
+    instruction: str, child_session: "AmplifierSession"
+) -> str:
+    """Expand one source using state local to the child and this source."""
+    resolver = child_session.coordinator.get_capability("mention_resolver")
+    if resolver is None:
+        return instruction
+
+    from amplifier_foundation.mentions import ContentDeduplicator
+    from amplifier_foundation.mentions import expand_mentions_in_instruction
+
+    working_dir = child_session.coordinator.get_capability("session.working_dir")
+    return await expand_mentions_in_instruction(
+        instruction,
+        resolver=resolver,
+        # Persona and task text must not deduplicate one another.
+        deduplicator=ContentDeduplicator(),
+        relative_to=Path(working_dir) if working_dir else Path.cwd(),
+    )
+
+
+# =============================================================================
+# Partial-output preservation for delegates that never finish
+# =============================================================================
+# When tool-delegate's wall-clock timeout fires it cancels the spawn coroutine.
+# `child_session.execute()` raises CancelledError, the post-run block below is
+# skipped, and everything the agent produced is discarded -- turning a hang into
+# data loss. This registry keeps the agent's own assistant text so the delegate
+# tool can hand the caller an INCOMPLETE-with-partial result instead of an empty
+# failure.
+#
+# This is the PRODUCER half of the contract whose CONSUMER shipped in
+# amplifier-foundation f42f48c (tool-delegate). That side reads an optional
+# `session.partial` capability:
+#
+#     (sub_session_id: str) -> {"text": str, "segments": int, "source": str} | None
+#
+# and degrades to `partial_available: false` when it is absent, returns None, or
+# raises. Nothing here may raise into the timeout path.
+#
+# NOTE: the transcript is separately checkpointed mid-run (see
+# _install_transcript_checkpoint below) so a timed-out sub-session stays
+# RESUMABLE. That is a different property from this one: the checkpoint makes
+# the work reachable by a later resume, this registry makes it readable by the
+# delegate call that timed out, at the moment it gives up.
+#
+# WHY THE RECORD IS PUBLISHED EAGERLY (and not only on the cancellation path)
+#
+# The obvious shape -- accumulate privately, publish from an `except
+# BaseException:` around execute() -- DOES NOT WORK against the consumer that
+# actually shipped, and fails silently rather than loudly. tool-delegate's
+# `_await_child_with_deadline` deliberately does NOT wait for a child that is
+# slow to unwind: at the deadline it calls `child_task.cancel()`, DETACHES the
+# task, and raises immediately. Its `except _DelegateTimeoutExpired:` handler
+# then calls `session.partial` straight away -- while the cancelled child task
+# has not yet been scheduled to run its own exception handlers. A partial
+# published from the child's unwind is therefore published AFTER the consumer
+# has already read and reported `partial_available: false`.
+#
+# Measured, cross-repo, against foundation f42f48c: the app logged "preserved 2
+# partial text segment(s), 42 chars" AFTER the delegate had logged "No partial
+# output could be recovered". Same run, wrong order, and both halves' own unit
+# tests passed. This is exactly the drift the round-trip check exists to catch.
+#
+# So the record is entered in the registry when the accumulator is installed and
+# is updated in place as text arrives -- readable at ANY instant, with no
+# dependence on cancellation ordering -- and is REMOVED when the sub-session
+# completes normally. `get_partial_output` reads a snapshot; nothing here awaits.
+
+# WHY `text` BLOCKS ALONE WERE NOT ENOUGH (model_performance-eem)
+#
+# This accumulator originally collected `content_block:end` payloads where
+# `block["type"] == "text"` and nothing else. Wired correctly, tested on both
+# sides, and STRUCTURALLY INCAPABLE of ever firing on a real workload.
+#
+# Measured by lane k64 across 18 delegate legs in 7 runs
+# (openai-evals-team-ci probes/k64-delegate-timeout-eval/TEXT-WINDOW-TABLE.md):
+#
+#   * a leg emits AT MOST ONE `text` block (16 legs: exactly 1; 2 legs: zero);
+#   * it lands in the final 0.19-0.72 s (mean 0.331 s) of a leg lasting
+#     5.4-222.0 s -- about 0.5% of the leg;
+#   * everything before it is `thinking` (1-25 blocks/leg) and `tool_call`
+#     (0-5).
+#
+# So a delegate killed by a per-delegate timeout had, by construction,
+# accumulated nothing. The one real timeout k64 observed had done 10 thinking
+# blocks, 45 tool calls and 11 provider responses -- and correctly returned
+# `partial_available: false`, because there was a great deal of work and no
+# *text*.
+#
+# The accumulator therefore also collects `thinking` and `tool_call` blocks,
+# in a SEPARATE channel used only when no assistant text exists at all. That
+# split is not tidiness, it is the honesty constraint below.
+#
+# THE HONESTY CONSTRAINT
+#
+# The CONSUMER (amplifier-foundation f42f48c) picks its own guidance string
+# from `bool(text)`, and that string says the partial "is unfinished work
+# salvaged from the agent mid-flight -- it has NOT been checked, concluded,
+# or self-reviewed". True of assistant prose. NOT true of raw thinking: prose
+# is at least addressed to a reader, private reasoning never was. Handing a
+# model its own unreviewed reasoning under that sentence is its own defect.
+#
+# foundation is a different repo and this change does not cross that boundary,
+# so honesty is carried the two ways the PRODUCER owns:
+#
+#   1. `source` becomes "spawn-accumulator:reasoning", distinct from the
+#      "spawn-accumulator" a text partial still returns, so a consumer can
+#      branch without parsing prose;
+#   2. the payload labels itself, at the head AND the tail -- the tail because
+#      foundation truncates to the LAST `partial_max_chars` characters
+#      (default 20,000), which 25 thinking blocks routinely exceed, so a
+#      head-only label is lost on exactly the long partials that need it.
+#
+# A leg that DID emit assistant text still returns the pre-widening record
+# byte for byte -- same text, same segments, same source, therefore the same
+# guidance string. The widening only reaches cases that previously returned
+# nothing at all.
+
+_PARTIAL_OUTPUTS: dict[str, dict] = {}
+_PARTIAL_MAX_SESSIONS = 64
+
+# CHOSEN, NOT MEASURED. `chunks` was effectively self-limiting (at most one
+# text block per leg); reasoning is not -- k64 saw up to 25 thinking blocks on
+# a single leg, and the wall-clock backstop allows legs of hours. Retain the
+# most recent reasoning up to this budget, oldest-first, so the registry
+# cannot grow without bound. 5x foundation's 20,000-char forward cap: large
+# enough that trimming here is not what the consumer sees, small enough that
+# 64 concurrent records stay bounded.
+_PARTIAL_REASONING_MAX_CHARS = 100_000
+
+# Per-tool-call rendering limits. A tool input can carry a whole file body;
+# the trace is for "what was it doing", not for replaying the call.
+_PARTIAL_TOOL_ARGS_SHOWN = 6
+_PARTIAL_TOOL_ARG_MAX_CHARS = 120
+
+_RECOVERED_HEADER = (
+    "[RECOVERED FROM AN UNFINISHED DELEGATE -- NOT DRAFT OUTPUT]\n"
+    "This delegate was killed before it wrote any answer at all. What follows "
+    "is NOT prose the agent composed for a reader: it is the agent's own "
+    "private reasoning and the trace of the tool calls it made, recovered "
+    "from its event stream. None of it was checked, concluded, self-reviewed, "
+    "or addressed to anyone. Read it as evidence of what the agent was doing "
+    "and what it had already looked at -- never as a partial answer.\n"
+)
+
+_RECOVERED_FOOTER = (
+    "\n[END OF RECOVERED WORK -- unreviewed agent reasoning and tool-call "
+    "trace, not a partial answer]"
+)
+
+
+def _describe_tool_call(block: dict) -> str:
+    """One line naming a tool call the agent made, with a short argument digest.
+
+    Shape is measured, not assumed: a real `tool_call` block carries
+    ``{"type", "id", "name", "input", "visibility"}`` -- the arguments live
+    under ``input``, NOT ``arguments``.
+    """
+    name = block.get("name") or "<unnamed tool>"
+    raw = block.get("input")
+    if not isinstance(raw, dict) or not raw:
+        return f"{name}()"
+    parts: list[str] = []
+    for key, value in list(raw.items())[:_PARTIAL_TOOL_ARGS_SHOWN]:
+        # Drop the empties that tool schemas default in; they carry no signal
+        # and crowd out the arguments that do.
+        if value is None or value is False or value == "" or value == [] or value == {}:
+            continue
+        if isinstance(value, str):
+            rendered = value
+            if len(rendered) > _PARTIAL_TOOL_ARG_MAX_CHARS:
+                rendered = rendered[:_PARTIAL_TOOL_ARG_MAX_CHARS] + "..."
+            rendered = repr(rendered)
+        else:
+            rendered = repr(value)
+            if len(rendered) > _PARTIAL_TOOL_ARG_MAX_CHARS:
+                rendered = rendered[:_PARTIAL_TOOL_ARG_MAX_CHARS] + "..."
+        parts.append(f"{key}={rendered}")
+    return f"{name}({', '.join(parts)})"
+
+
+def _render_recovered_work(reasoning: list[str], tool_calls: list[str]) -> str:
+    """Render the no-text channel as a self-labelling payload."""
+    sections = [_RECOVERED_HEADER]
+    if tool_calls:
+        sections.append(
+            f"\nTOOL CALLS THE AGENT MADE ({len(tool_calls)}), in order:\n"
+            + "\n".join(f"  {i}. {call}" for i, call in enumerate(tool_calls, 1))
+            + "\n"
+        )
+    if reasoning:
+        sections.append(
+            f"\nAGENT REASONING ({len(reasoning)} segment(s)) -- unreviewed, "
+            "never addressed to a reader:\n\n" + "\n\n".join(reasoning) + "\n"
+        )
+    sections.append(_RECOVERED_FOOTER)
+    return "".join(sections)
+
+
+def _record_has_content(record: dict) -> bool:
+    """True when anything at all was accumulated, in any channel."""
+    return bool(
+        record.get("chunks") or record.get("reasoning") or record.get("tool_calls")
+    )
+
+
+def get_partial_output(sub_session_id: str) -> dict | None:
+    """``session.partial`` capability: what a sub-session produced before it died.
+
+    Returns ``{"text", "segments", "source"}`` for a sub-session that was
+    cancelled or timed out mid-flight, or ``None`` when nothing was preserved.
+
+    Two channels, and the first that has anything wins:
+
+    * assistant **text** -> exactly the pre-widening record
+      (``source: "spawn-accumulator"``, ``segments`` counting text segments);
+    * otherwise the agent's **reasoning and tool-call trace** -> a labelled
+      payload under ``source: "spawn-accumulator:reasoning"``, with
+      ``segments`` counting reasoning segments plus tool calls.
+
+    Reads are destructive -- one delegate call consumes one record -- so the
+    registry cannot grow without bound on a long-lived root session. A record
+    with nothing in either channel reads as ``None``: "produced nothing" and
+    "produced nothing recoverable" are the same answer to the consumer, and
+    the widening must not manufacture a partial out of an empty accumulator.
+    """
+    record = _PARTIAL_OUTPUTS.pop(sub_session_id, None)
+    if not record:
+        return None
+    chunks = list(record.get("chunks") or ())
+    if chunks:
+        return {
+            "text": "".join(chunks),
+            "segments": len(chunks),
+            "source": "spawn-accumulator",
+        }
+    reasoning = list(record.get("reasoning") or ())
+    tool_calls = list(record.get("tool_calls") or ())
+    if not reasoning and not tool_calls:
+        return None
+    return {
+        "text": _render_recovered_work(reasoning, tool_calls),
+        "segments": len(reasoning) + len(tool_calls),
+        "source": "spawn-accumulator:reasoning",
+    }
+
+
+def _publish_partial(sub_session_id: str, record: dict) -> None:
+    """Enter an in-flight accumulator in the registry, evicting oldest-first."""
+    while len(_PARTIAL_OUTPUTS) >= _PARTIAL_MAX_SESSIONS:
+        oldest = next(iter(_PARTIAL_OUTPUTS))
+        _PARTIAL_OUTPUTS.pop(oldest, None)
+        logger.warning(
+            "Partial-output registry is at its %d-session cap; evicted %s to "
+            "make room for %s",
+            _PARTIAL_MAX_SESSIONS,
+            oldest,
+            sub_session_id,
+        )
+    _PARTIAL_OUTPUTS[sub_session_id] = record
+
+
+def _discard_partial(sub_session_id: str) -> None:
+    """Drop a record for a sub-session that completed normally."""
+    _PARTIAL_OUTPUTS.pop(sub_session_id, None)
+
+
+def _seal_partial(sub_session_id: str, record: dict) -> None:
+    """Confirm an accumulator is readable after the sub-session failed to finish.
+
+    The record is normally already published (see the note above); this
+    re-publishes it if it was evicted under the cap, and logs what survived.
+    Synchronous by design: awaiting anything while unwinding a timeout risks
+    blocking past the very deadline that caused the unwind.
+    """
+    if not _record_has_content(record):
+        return
+    if sub_session_id not in _PARTIAL_OUTPUTS:
+        _publish_partial(sub_session_id, record)
+    chunks = record.get("chunks") or []
+    reasoning = record.get("reasoning") or []
+    tool_calls = record.get("tool_calls") or []
+    logger.warning(
+        "Sub-session %s did not complete; preserved %d assistant text "
+        "segment(s) (%d chars), %d reasoning segment(s) (%d chars), "
+        "%d tool call(s)",
+        sub_session_id,
+        len(chunks),
+        sum(len(c) for c in chunks),
+        len(reasoning),
+        sum(len(r) for r in reasoning),
+        len(tool_calls),
+    )
+
+
+def _trim_reasoning(reasoning: list[str]) -> None:
+    """Bound retained reasoning in place, dropping oldest segments first.
+
+    Keeps the most recent thinking, which is both the closest to what the
+    agent was doing when it died and consistent with the consumer's own
+    tail-keeping truncation.
+    """
+    total = sum(len(segment) for segment in reasoning)
+    while len(reasoning) > 1 and total > _PARTIAL_REASONING_MAX_CHARS:
+        total -= len(reasoning.pop(0))
+
+
+def _open_partial(sub_session_id: str, hooks):
+    """Start accumulating the agent's in-flight work, published from the first moment.
+
+    Returns ``(record, unregister)``. ``unregister`` is ``None`` when there is
+    no hooks coordinator to register against -- in that case nothing can ever
+    be accumulated, so nothing is published either and the consumer correctly
+    degrades to ``partial_available: false``.
+
+    Three channels are collected, and only one is ever returned (see
+    ``get_partial_output``): assistant ``text``, the agent's ``thinking``, and
+    its ``tool_call`` trace. Collecting the last two is what makes the feature
+    reachable on a real leg at all -- see the module note above.
+
+    The hook is registered at low priority so it observes blocks after the UI
+    has rendered them and never influences rendering.
+    """
+    record: dict = {"chunks": [], "reasoning": [], "tool_calls": []}
+    if not hooks:
+        return record, None
+
+    from amplifier_core.events import CONTENT_BLOCK_END
+    from amplifier_core.hooks import HookResult
+
+    async def _accumulate_partial(event: str, data: dict) -> HookResult:
+        block = data.get("block")
+        if not isinstance(block, dict):
+            return HookResult()
+        block_type = block.get("type")
+        if block_type == "text":
+            text = block.get("text") or ""
+            if text:
+                record["chunks"].append(text)
+        elif block_type == "thinking":
+            # Measured shape: a thinking block carries its reasoning under
+            # `text`, the same field name a text block uses.
+            text = block.get("text") or ""
+            if text:
+                record["reasoning"].append(text)
+                _trim_reasoning(record["reasoning"])
+        elif block_type == "tool_call":
+            record["tool_calls"].append(_describe_tool_call(block))
+        return HookResult()
+
+    unregister = hooks.register(
+        CONTENT_BLOCK_END,
+        _accumulate_partial,
+        priority=999,
+        name="_spawn_partial",
+    )
+    _publish_partial(sub_session_id, record)
+    return record, unregister
 
 
 # Capture default sys.path entries at import time.
@@ -195,6 +674,219 @@ def _filter_hooks(
     return new_config
 
 
+_REDACTION_SENTINEL = "[REDACTED]"
+
+
+def _find_redacted_values(
+    value: object, path: str = "", is_sensitive_value: bool = False
+) -> list[str]:
+    """Recursively collect dotted/bracketed paths still holding the redaction sentinel.
+
+    Used at resume time (see resume_sub_session's credential refresh) to detect
+    secret-bearing config fields that were NOT successfully re-hydrated from
+    live settings. redact_secrets() (amplifier_core.utils.truncate) replaces
+    sensitive values with the literal string "[REDACTED]" before persisting
+    session metadata to disk; this is the inverse-direction check that flags
+    any such literal still present after the refresh pass.
+
+    Args:
+        value: Any nested dict/list/scalar structure (e.g. merged_config["hooks"]).
+        path: Internal accumulator for the current traversal path.
+
+    Returns:
+        List of paths (e.g. "[2].config.destinations[0].api_key") where the
+        sentinel value was found. Empty list if nothing is redacted.
+    """
+    found: list[str] = []
+    if isinstance(value, dict):
+        for key, sub_value in value.items():
+            found.extend(
+                _find_redacted_values(
+                    sub_value,
+                    f"{path}.{key}",
+                    isinstance(key, str) and key.lower() in SENSITIVE_KEYS,
+                )
+            )
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            found.extend(_find_redacted_values(item, f"{path}[{index}]"))
+    elif is_sensitive_value and value == _REDACTION_SENTINEL:
+        found.append(path or "<root>")
+    return found
+
+
+# ---------------------------------------------------------------------------
+# Mid-run transcript checkpointing
+# ---------------------------------------------------------------------------
+#
+# WHY THIS EXISTS
+#
+# Both spawn_sub_session and resume_sub_session used to call store.save() only
+# AFTER a successful `await child_session.execute(...)`. A wall-clock timeout in
+# tool-delegate CANCELS that await, so the save never ran, the child session was
+# cleaned up in the outer finally, and nothing about the timed-out sub-session
+# ever reached SessionStore. The session_id the caller was handed back therefore
+# could not be resumed -- `delegate(session_id=...)` failed with "Session not
+# found. May have expired or never existed."
+#
+# THE CONSTRAINT THAT SHAPES THE FIX
+#
+# Persisting from the CANCELLATION path would require awaiting
+# context.get_messages() while the task is already unwinding a deadline. Any
+# await there can block past the very deadline that caused the unwind,
+# re-creating the hang the timeout exists to bound -- and store.save() is
+# synchronous I/O, so an `asyncio.wait_for` around it could not interrupt the
+# part most likely to be slow anyway. So the cancellation path is left ENTIRELY
+# UNTOUCHED: it gains no await, no write, and no new code at all. Instead the
+# transcript is checkpointed DURING normal execution, where blocking is already
+# accepted (the post-run save has always done exactly this work).
+#
+# WHY THE CHECKPOINT FIRES ON provider:request, NOT provider:response
+#
+# provider:request is the only point in the orchestrator loop where the message
+# list is guaranteed TOOL-PAIR-BALANCED: the previous round's tool results have
+# all been appended, and the next assistant message (which may open new
+# tool_calls) has not been produced yet. Checkpointing after a response would
+# persist an assistant message whose tool_calls have no matching results, and
+# resuming that transcript reproduces the "No tool call found for function call
+# output" class of provider error. Balanced-by-construction is the point.
+
+_CHECKPOINT_INTERVAL_ENV = "AMPLIFIER_SPAWN_CHECKPOINT_INTERVAL_S"
+
+# CHOSEN, NOT MEASURED. No data exists on sub-session checkpoint sizes because
+# no mid-run checkpoint has ever been written. 30 s bounds the transcript lost
+# to a timeout to at most one window, while capping write amplification on
+# fast-iterating sub-sessions (which would otherwise rewrite the whole
+# transcript once per provider call). Override with the env var above; a
+# negative value disables mid-run checkpointing entirely.
+_DEFAULT_CHECKPOINT_INTERVAL_S = 30.0
+
+
+def _checkpoint_interval_s() -> float:
+    """Resolve the minimum interval between mid-run transcript checkpoints."""
+    raw = os.environ.get(_CHECKPOINT_INTERVAL_ENV)
+    if raw is None or raw.strip() == "":
+        return _DEFAULT_CHECKPOINT_INTERVAL_S
+    try:
+        return float(raw)
+    except ValueError:
+        logger.warning(
+            f"Invalid {_CHECKPOINT_INTERVAL_ENV}={raw!r}; "
+            f"using default {_DEFAULT_CHECKPOINT_INTERVAL_S}s"
+        )
+        return _DEFAULT_CHECKPOINT_INTERVAL_S
+
+
+async def _write_checkpoint(
+    session: "AmplifierSession",
+    store,
+    session_id: str,
+    metadata: dict,
+) -> bool:
+    """Snapshot the live transcript to SessionStore. Best-effort, never raises.
+
+    MUST only ever be called from the NORMAL execution path (pre-execute, or
+    from a provider:request hook). Calling it while unwinding a cancellation
+    would reintroduce the unbounded await this whole design exists to avoid.
+
+    Returns True if a checkpoint was written, False if it was skipped or failed.
+    """
+    from datetime import UTC
+    from datetime import datetime
+
+    try:
+        context = session.coordinator.get("context")
+        transcript = await context.get_messages() if context else []
+        snapshot = dict(metadata)
+        snapshot["status"] = "in_progress"
+        snapshot["turn_count"] = len(transcript)
+        snapshot["last_updated"] = datetime.now(UTC).isoformat()
+        store.save(session_id, transcript, snapshot)
+        logger.debug(
+            f"Sub-session {session_id} checkpointed ({len(transcript)} messages)"
+        )
+        return True
+    except Exception as e:
+        # A failed checkpoint must never take down the run it is protecting.
+        # CancelledError is a BaseException and is deliberately NOT caught here:
+        # if the hook itself is cancelled, that cancellation must propagate.
+        logger.debug(f"Transcript checkpoint for {session_id} failed: {e}")
+        return False
+
+
+async def _install_transcript_checkpoint(
+    session: "AmplifierSession",
+    store,
+    session_id: str,
+    metadata: dict,
+    write_now: bool = True,
+):
+    """Register a throttled provider:request checkpoint on ``session``.
+
+    When ``write_now`` is True (the spawn path), one checkpoint is written
+    immediately so the session_id is resolvable in SessionStore from before the
+    first provider call onward -- a timeout that fires during the very first
+    LLM request still leaves a resumable (if short) session rather than
+    nothing at all. That write also seeds the throttle.
+
+    When False (the resume path), the store already holds this session and
+    nothing has been added to the transcript yet, so no immediate write is
+    needed and the first provider:request checkpoints straight away.
+
+    Returns a zero-arg callable that unregisters the hook (a no-op if no hook
+    was registered).
+    """
+
+    def _noop() -> None:
+        return None
+
+    interval = _checkpoint_interval_s()
+    if interval < 0:
+        # Explicitly opted out: no pre-registration, no mid-run checkpoints.
+        return _noop
+
+    last_written: list[float | None] = [None]
+
+    if write_now:
+        await _write_checkpoint(session, store, session_id, metadata)
+        last_written[0] = time.monotonic()
+
+    hooks = session.coordinator.get("hooks")
+    if hooks is None or not hasattr(hooks, "register"):
+        # No hook registry: the pre-registration write above still stands, but
+        # no mid-run events will fire, so there is nothing further to install.
+        return _noop
+
+    try:
+        from amplifier_core.events import PROVIDER_REQUEST
+        from amplifier_core.hooks import HookResult
+    except ImportError as e:  # pragma: no cover - kernel always provides these
+        logger.debug(f"Transcript checkpointing unavailable: {e}")
+        return _noop
+
+    async def _on_provider_request(event: str, data: dict) -> HookResult:
+        now = time.monotonic()
+        previous = last_written[0]
+        if previous is not None and (now - previous) < interval:
+            return HookResult()
+        last_written[0] = now
+        await _write_checkpoint(session, store, session_id, metadata)
+        return HookResult()
+
+    try:
+        unregister = hooks.register(
+            PROVIDER_REQUEST,
+            _on_provider_request,
+            priority=999,
+            name="_spawn_transcript_checkpoint",
+        )
+    except Exception as e:
+        logger.debug(f"Could not register transcript checkpoint hook: {e}")
+        return _noop
+
+    return unregister if callable(unregister) else _noop
+
+
 async def spawn_sub_session(
     agent_name: str,
     instruction: str,
@@ -286,11 +978,59 @@ async def spawn_sub_session(
             live_agents = (parent_coord.config or {}).get("agents") or {}
         except AttributeError:
             live_agents = {}
+
+        # Reconcile this propagation with the overlay's OWN access-control
+        # declaration (agent_config["agents"] -- a Smart Single Value:
+        # "none" | list-of-names | "all"/absent). merge_configs() already
+        # applied this same declaration once, but only against the STATIC
+        # parent snapshot it can see -- a mode-contributed live agent named
+        # in an explicit allowlist isn't in that snapshot, so merge_configs
+        # resolves it to an empty dict there (this was PR #178/#233's own
+        # documented under-delivery: "even an explicit agents: [sibling_b]
+        # declaration wouldn't reach sibling_b -- the source dict is the
+        # wrong one"). Left unhandled, the block below would then blindly
+        # union in the FULL live registry regardless of that declaration,
+        # silently re-opening delegation for an agent that said "none" or
+        # handing it agents outside its stated allowlist -- defeating the
+        # sub-agent access-control contract merge_configs() exists to
+        # enforce (commit d609bb2; documented in AGENT_AUTHORING.md).
+        #
+        # So: apply the declaration a second time here, against the live
+        # registry, before it gets merged in. This reconciles both intents
+        # in one place -- #233's "mode siblings must be reachable" and the
+        # original "agents: declares exactly who I can delegate to."
+        #
+        # Gate on the OVERLAY (agent_config), NOT on merged_config["agents"].
+        # An unrestricted agent (no `agents:` key) whose parent simply has
+        # no STATIC agents also produces an empty merged_config["agents"] --
+        # gating on emptiness there would wrongly suppress propagation for
+        # that agent too. The overlay's own declared value is the only
+        # signal that distinguishes "restricted to nothing/some" from
+        # "unrestricted, parent just has nothing (yet) in the snapshot."
+        agent_filter = agent_config.get("agents")
+        if agent_filter == "none":
+            live_agents = {}
+        elif isinstance(agent_filter, list):
+            live_agents = {
+                name: cfg for name, cfg in live_agents.items() if name in agent_filter
+            }
+        # else: "all", None, or absent -- inherit the live registry unchanged
+        # (current/original #233 behavior).
+
         if live_agents:
-            child_agents = merged_config.setdefault("agents", {})
+            # Build a FRESH dict and rebind it; never mutate the dict
+            # merged_config already holds. merge_configs() deep-copies the
+            # agents dict only when it is non-empty, and merge_agent_dicts()
+            # starts from a shallow parent.copy() -- so an EMPTY parent
+            # "agents" dict arrives here as the parent session's own object.
+            # setdefault()-then-mutate would then write the live registry
+            # straight into the parent's live config and hand the child the
+            # very same dict (cross-session state leak).
+            child_agents = dict(merged_config.get("agents") or {})
             for name, cfg in live_agents.items():
                 if name not in child_agents:
                     child_agents[name] = copy.deepcopy(cfg)
+            merged_config["agents"] = child_agents
     # === end issue #233 fix (agents) ===
 
     # Apply tool inheritance filtering if specified
@@ -308,6 +1048,11 @@ async def spawn_sub_session(
         merged_config = _filter_hooks(
             merged_config, hook_inheritance, agent_hook_modules
         )
+
+    # Keep caller intent separate from the agent-authored fallback.  The
+    # merged mount plan gets the actual effective chain below, while metadata
+    # records only an explicit caller override for cold resume precedence.
+    _caller_provider_preferences = _serialize_provider_preferences(provider_preferences)
 
     # Defense-in-depth: read routing-resolved provider_preferences from agent config
     # when no explicit preferences were passed by the caller.
@@ -332,13 +1077,44 @@ async def spawn_sub_session(
                 len(provider_preferences),
             )
 
-    # Apply provider preferences if specified (ordered fallback chain)
-    if provider_preferences:
-        from amplifier_foundation import apply_provider_preferences_with_resolution
+    # Serialize the same complete ordered chain that resolution sees before
+    # mounting and persisting.  In particular, do not leave an older
+    # agent/default chain at config["provider_preferences"] when a caller
+    # supplied a different preference.
+    _effective_provider_preferences = _serialize_provider_preferences(
+        provider_preferences
+    )
+    if _effective_provider_preferences:
+        merged_config = {
+            **merged_config,
+            "provider_preferences": _effective_provider_preferences,
+        }
+    else:
+        merged_config = dict(merged_config)
+        merged_config.pop("provider_preferences", None)
 
-        merged_config = await apply_provider_preferences_with_resolution(
+    # Apply provider preferences if specified (ordered fallback chain).
+    # Newer Foundation records every attempt in ``_resolution_diagnostics``;
+    # it suppresses its per-attempt warning when a sink is supplied so the
+    # CLI can emit one final, truthful diagnostic after the full chain fails.
+    _spawn_preference_failure: dict[str, Any] | None = None
+    if provider_preferences:
+        merged_config, _resolution_diagnostics = await _apply_provider_preferences(
             merged_config, provider_preferences, parent_session.coordinator
         )
+        failure = _preference_failure(
+            _resolution_diagnostics,
+            merged_config.get("providers") or [],
+            provider_preferences,
+        )
+        if failure is not None:
+            _spawn_preference_failure = {
+                "agent_name": agent_name,
+                "preferences_source": (
+                    "caller" if _caller_provider_preferences else "agent_overlay"
+                ),
+                **failure,
+            }
 
     # Apply orchestrator config override if specified (recipe-level rate limiting)
     # Session reads orchestrator config from: config["session"]["orchestrator"]["config"]
@@ -367,6 +1143,21 @@ async def spawn_sub_session(
             session_metadata,
         )
 
+    # Permissions are boundaries, not overlay preferences. Bind relative image
+    # paths to the same working directory the child will receive, and apply the
+    # policy before BOTH subprocess dispatch and in-process Core construction.
+    _child_working_dir = parent_session.coordinator.get_capability(
+        "session.working_dir"
+    ) or str(Path.cwd().resolve())
+    merged_config = restrict_child_images(
+        parent_session.config,
+        merged_config,
+        overlay=agent_config,
+        working_dir=_child_working_dir,
+        parent_coordinator=parent_coord,
+        tool_inheritance=tool_inheritance,
+    )
+
     # Generate child session ID using W3C Trace Context span_id pattern
     # Use 16 hex chars (8 bytes) for fixed-length, filesystem-safe IDs
     if not sub_session_id:
@@ -382,10 +1173,13 @@ async def spawn_sub_session(
     if use_subprocess or spawn_mode == "subprocess":
         from amplifier_foundation.subprocess_runner import run_session_in_subprocess
 
-        project_path = str(
-            parent_session.coordinator.get_capability("session.working_dir")
-            or Path.cwd()
-        )
+        if agent_name == "self":
+            logger.warning(
+                "Self-delegated subprocess %s cannot inherit the in-process base "
+                "system prompt; preserving legacy subprocess dispatch.",
+                sub_session_id,
+            )
+        project_path = str(_child_working_dir)
         child_config = {k: v for k, v in merged_config.items() if k != "spawn_mode"}
 
         # Extract bundle context to propagate to subprocess child.
@@ -443,6 +1237,13 @@ async def spawn_sub_session(
             "turn_count": 1,
             "metadata": {},
         }
+
+    self_base_prompt_builder = None
+    if agent_name == "self":
+        # A source-bearing root without the public Foundation factory must
+        # refuse before creating a child. A no-source root intentionally has
+        # neither capability and preserves its ordinary child behavior.
+        self_base_prompt_builder = _get_self_base_prompt_builder(parent_session)
 
     # Create child session with parent_id and inherited UX systems (kernel mechanism)
     # NOTE: We intentionally do NOT share parent's loader here.
@@ -514,6 +1315,17 @@ async def spawn_sub_session(
             f"Shared {len(paths_to_share)} sys.path entries from parent to child session"
         )
 
+    # Working directory - register BEFORE initialize(). Any capability a module
+    # consumes while mounting or in on_session_ready must be registered before
+    # initialize(), because module mounting and on_session_ready both run during
+    # initialize(); a capability registered afterwards is invisible to them (the
+    # module sees it as absent). This affects ANY module, not just hooks.
+    # Fall back to cwd so the value is never empty even when the parent
+    # session was created without an explicit working_dir capability.
+    child_session.coordinator.register_capability(
+        "session.working_dir", _child_working_dir
+    )
+
     # Initialize child session (mounts modules per merged config)
     # Now the resolver is available for loading modules with source: directives
     await child_session.initialize()
@@ -575,30 +1387,12 @@ async def spawn_sub_session(
             "mention_resolver", AppMentionResolver()
         )
 
-    # Mention deduplicator - inherit from parent to preserve session-wide deduplication state
-    parent_deduplicator = parent_session.coordinator.get_capability(
-        "mention_deduplicator"
+    # A child must not reuse the parent's deduplicator.  Persona and task
+    # expansion use distinct fresh instances below, and the capability remains
+    # child-owned for consumers that need one.
+    child_session.coordinator.register_capability(
+        "mention_deduplicator", ContentDeduplicator()
     )
-    if parent_deduplicator:
-        child_session.coordinator.register_capability(
-            "mention_deduplicator", parent_deduplicator
-        )
-    else:
-        # Fallback to fresh deduplicator if parent doesn't have one
-        child_session.coordinator.register_capability(
-            "mention_deduplicator", ContentDeduplicator()
-        )
-
-    # Working directory - inherit from parent for consistent path resolution
-    # This ensures child sessions use the same project directory as parent
-    # (critical for server/web deployments where process cwd differs from user's project)
-    parent_working_dir = parent_session.coordinator.get_capability(
-        "session.working_dir"
-    )
-    if parent_working_dir:
-        child_session.coordinator.register_capability(
-            "session.working_dir", parent_working_dir
-        )
 
     # Routing capability — inherit so child's hooks-routing can compose runtime overrides.
     # When the parent has a session.routing capability (registered by the routing-matrix
@@ -649,11 +1443,22 @@ async def spawn_sub_session(
             use_subprocess=use_subprocess,
         )
 
-    async def child_resume_capability(sub_session_id: str, instruction: str) -> dict:
+    async def child_resume_capability(
+        sub_session_id: str,
+        instruction: str,
+        provider_preferences: list | None = None,
+        model_role: str | list[str] | None = None,
+    ) -> dict:
+        # Kept in step with child_spawn_capability above: a caller that can
+        # pin a provider at spawn must be able to pin the same one on every
+        # subsequent leg. Both extras are optional so an older caller that
+        # still invokes (sub_session_id, instruction) keeps working unchanged.
         return await resume_sub_session(
             sub_session_id=sub_session_id,
             instruction=instruction,
             parent_session=parent_session,
+            provider_preferences=provider_preferences,
+            model_role=model_role,
         )
 
     child_session.coordinator.register_capability(
@@ -662,6 +1467,8 @@ async def spawn_sub_session(
     child_session.coordinator.register_capability(
         "session.resume", child_resume_capability
     )
+    # Partial-output recovery for grandchildren that time out under this child.
+    child_session.coordinator.register_capability("session.partial", get_partial_output)
 
     # Approval provider (for hooks-approval module, if active)
     register_provider_fn = child_session.coordinator.get_capability(
@@ -677,37 +1484,60 @@ async def spawn_sub_session(
         register_provider_fn(approval_provider)
         logger.debug(f"Registered approval provider for child session {sub_session_id}")
 
-    # Inject agent's system instruction
-    # Check top-level instruction first (from agent .md file body), then nested system.instruction
+    # Render exactly one immutable base prompt AFTER child initialization and
+    # child-owned cwd/mention capabilities are ready.  Never await or copy the
+    # parent's installed factory: hooks may have wrapped it with parent-specific
+    # status/routing/skills state.
     system_instruction = agent_config.get("instruction") or agent_config.get(
         "system", {}
     ).get("instruction")
+    base_prompt_snapshot = ""
     if system_instruction:
         context = child_session.coordinator.get("context")
-        # Expand @-mentions in the agent body before injecting as system message.
-        # Content lands inline as <context_file> XML blocks prepended to the instruction.
-        _resolver = child_session.coordinator.get_capability("mention_resolver")
-        if _resolver is not None:
-            from amplifier_foundation.mentions import expand_mentions_in_instruction
+        base_prompt_snapshot = await _expand_system_instruction(
+            system_instruction, child_session
+        )
+    elif agent_name == "self":
+        if self_base_prompt_builder is not None:
+            child_factory = self_base_prompt_builder(child_session)
+            base_prompt_snapshot = await child_factory()
+        else:
+            logger.warning(
+                "Self-delegated child %s has no reconstructable base-prompt "
+                "builder; preserving existing child context behavior without "
+                "installing an empty system-prompt factory.",
+                sub_session_id,
+            )
 
-            _deduplicator = child_session.coordinator.get_capability(
-                "mention_deduplicator"
+    if base_prompt_snapshot:
+        context = child_session.coordinator.get("context")
+        if await _install_frozen_system_prompt(context, base_prompt_snapshot):
+            _register_frozen_base_system_prompt_builder(
+                child_session, base_prompt_snapshot
             )
-            _wd = child_session.coordinator.get_capability("session.working_dir")
-            _rel_to = Path(_wd) if _wd else Path.cwd()
-            system_instruction = await expand_mentions_in_instruction(
-                system_instruction,
-                resolver=_resolver,
-                deduplicator=_deduplicator,
-                relative_to=_rel_to,
+        else:
+            logger.warning(
+                "Child %s has no system-prompt installation surface; resolved "
+                "base prompt will not be installed.",
+                sub_session_id,
             )
-        if context and hasattr(context, "add_message"):
-            await context.add_message({"role": "system", "content": system_instruction})
 
     # Register temporary hook to capture orchestrator:complete data
     # This gives us status, turn_count, and metadata from the orchestrator
     completion_data: dict = {}
     hooks = child_session.coordinator.get("hooks")
+    if _spawn_preference_failure is not None:
+        _spawn_preference_failure["session_id"] = sub_session_id
+        logger.warning(
+            "Sub-session %s: provider preference chain was unresolved "
+            "(reason=%s); selected provider=%s model=%s.",
+            sub_session_id,
+            _spawn_preference_failure["reason"],
+            _spawn_preference_failure["provider"],
+            _spawn_preference_failure["model"],
+        )
+        if hooks:
+            await hooks.emit("provider:fallback", _spawn_preference_failure)
     unregister_hook = None
     if hooks:
         from amplifier_core.hooks import HookResult
@@ -723,70 +1553,107 @@ async def spawn_sub_session(
             name="_spawn_capture",
         )
 
+    # Accumulate assistant text as it is produced, so a delegate killed by
+    # tool-delegate's wall-clock timeout still has recoverable output.
+    partial_record, unregister_partial = _open_partial(sub_session_id, hooks)
+
     # Expand @-mentions in delegation instruction before executing.
     # Content lands inline as <context_file> XML blocks prepended to the instruction.
     if instruction:
-        _instr_resolver = child_session.coordinator.get_capability("mention_resolver")
-        if _instr_resolver is not None:
-            from amplifier_foundation.mentions import expand_mentions_in_instruction
+        instruction = await _expand_system_instruction(instruction, child_session)
 
-            _instr_dedup = child_session.coordinator.get_capability(
-                "mention_deduplicator"
-            )
-            _instr_wd = child_session.coordinator.get_capability("session.working_dir")
-            _instr_rel = Path(_instr_wd) if _instr_wd else Path.cwd()
-            instruction = await expand_mentions_in_instruction(
-                instruction,
-                resolver=_instr_resolver,
-                deduplicator=_instr_dedup,
-                relative_to=_instr_rel,
-            )
+    # ---------------------------------------------------------------------
+    # Build persistence state BEFORE execute()
+    #
+    # Everything the metadata needs is already known at this point, and
+    # resume_sub_session reconstructs a session purely from metadata["config"]
+    # + metadata["agent_overlay"] + the transcript. Building it here is what
+    # lets the transcript be checkpointed DURING the run (see
+    # _install_transcript_checkpoint above) instead of only after a successful
+    # execute() -- which is what left timed-out sub-sessions unresumable.
+    # ---------------------------------------------------------------------
+    from datetime import UTC
+    from datetime import datetime
+
+    from .session_store import SessionStore
+
+    # Extract or generate trace_id for W3C Trace Context pattern
+    # Root session ID is the trace_id, propagate it to all children
+    parent_trace_id = getattr(parent_session, "trace_id", parent_session.session_id)
+
+    # Extract child_span from sub_session_id for short_id resolution
+    # Format: {parent_id}-{child_span}_{agent_name}
+    child_span: str | None = None
+    if sub_session_id and "_" in sub_session_id and "-" in sub_session_id:
+        base = sub_session_id.rsplit("_", 1)[0]  # Remove agent name
+        child_span = base.rsplit("-", 1)[-1]  # Get child_span (16 hex chars)
+
+    metadata = {
+        "session_id": sub_session_id,
+        "parent_id": parent_session.session_id,
+        "trace_id": parent_trace_id,  # W3C Trace Context: trace entire conversation
+        "agent_name": agent_name,
+        "child_span": child_span,  # For short_id resolution (first 8 chars = short_id)
+        "created": datetime.now(UTC).isoformat(),
+        "config": merged_config,
+        "agent_overlay": agent_config,
+        "turn_count": 1,
+        "bundle_context": _extract_bundle_context(parent_session),
+        "self_delegation_depth": self_delegation_depth,  # For recursion limit tracking
+        # Store working_dir for session sync between CLI and web
+        "working_dir": str(Path.cwd().resolve()),
+    }
+    if _caller_provider_preferences:
+        metadata["caller_provider_preferences"] = _caller_provider_preferences
+    # This persistence metadata is intentionally outside config/session
+    # metadata, so it is never emitted through kernel telemetry.
+    if base_prompt_snapshot:
+        metadata[SYSTEM_PROMPT_SNAPSHOT_KEY] = {
+            "schema": SYSTEM_PROMPT_SNAPSHOT_SCHEMA,
+            "content": base_prompt_snapshot,
+        }
+
+    store = SessionStore()
+    unregister_checkpoint = await _install_transcript_checkpoint(
+        child_session, store, sub_session_id, metadata, write_now=True
+    )
 
     # Execute instruction in child session; cleanup MUST run even on CancelledError
+    #
+    # NOTE: the `except BaseException` below is SYNCHRONOUS ONLY and must stay
+    # that way. A timeout cancels execute(), and the cancellation path must
+    # remain free of any await -- the transcript has already been checkpointed
+    # above and by the provider:request hook, so nothing needs to be *fetched*
+    # while unwinding. The handler only confirms and logs an already-published
+    # accumulator; it is NOT what makes the partial readable (see the note at
+    # the top of this module -- the consumer often reads before this runs).
     try:
         try:
             response = await child_session.execute(instruction)
+        except BaseException:
+            # Timed out or cancelled: the post-run block below never runs, so
+            # the agent's own partial text stays published for the delegate
+            # tool to read. Synchronous only -- see _seal_partial.
+            _seal_partial(sub_session_id, partial_record)
+            raise
+        else:
+            # Completed normally: there is no partial to offer, and the
+            # registry must not carry one.
+            _discard_partial(sub_session_id)
         finally:
             if unregister_hook:
                 unregister_hook()
+            if unregister_partial:
+                unregister_partial()
+            unregister_checkpoint()
 
-        # Persist state for multi-turn resumption
-        from datetime import UTC
-        from datetime import datetime
-
-        from .session_store import SessionStore
-
+        # Persist final state for multi-turn resumption
         context = child_session.coordinator.get("context")
         transcript = await context.get_messages() if context else []
 
-        # Extract or generate trace_id for W3C Trace Context pattern
-        # Root session ID is the trace_id, propagate it to all children
-        parent_trace_id = getattr(parent_session, "trace_id", parent_session.session_id)
+        metadata["status"] = "complete"
+        metadata["last_updated"] = datetime.now(UTC).isoformat()
 
-        # Extract child_span from sub_session_id for short_id resolution
-        # Format: {parent_id}-{child_span}_{agent_name}
-        child_span: str | None = None
-        if sub_session_id and "_" in sub_session_id and "-" in sub_session_id:
-            base = sub_session_id.rsplit("_", 1)[0]  # Remove agent name
-            child_span = base.rsplit("-", 1)[-1]  # Get child_span (16 hex chars)
-
-        metadata = {
-            "session_id": sub_session_id,
-            "parent_id": parent_session.session_id,
-            "trace_id": parent_trace_id,  # W3C Trace Context: trace entire conversation
-            "agent_name": agent_name,
-            "child_span": child_span,  # For short_id resolution (first 8 chars = short_id)
-            "created": datetime.now(UTC).isoformat(),
-            "config": merged_config,
-            "agent_overlay": agent_config,
-            "turn_count": 1,
-            "bundle_context": _extract_bundle_context(parent_session),
-            "self_delegation_depth": self_delegation_depth,  # For recursion limit tracking
-            # Store working_dir for session sync between CLI and web
-            "working_dir": str(Path.cwd().resolve()),
-        }
-
-        store = SessionStore()
         store.save(sub_session_id, transcript, metadata)
         logger.debug(f"Sub-session {sub_session_id} state persisted")
 
@@ -823,10 +1690,347 @@ async def spawn_sub_session(
     }
 
 
+# ---------------------------------------------------------------------------
+# Provider promotion across the resume boundary
+# ---------------------------------------------------------------------------
+#
+# WHY THIS EXISTS (model_performance-rc0 / -n1i)
+#
+# A delegate spawned with model_role/provider_preferences gets its preferred
+# provider promoted to priority 0 by apply_provider_preferences_with_resolution
+# (see spawn_sub_session). That symbol used to appear EXACTLY ONCE in this
+# file -- inside spawn_sub_session -- so the resume path could not rebuild the
+# promotion after anything disturbed it. Combined with the credential refresh
+# re-imposing settings `priority` (fixed separately, see
+# narrow_overrides_to_secrets), a resumed leg silently re-resolved to the
+# settings priority-0 provider: 39 of 66 delegate resumes changed model in a
+# 2,078-session archive, 37 of them cheap -> expensive.
+#
+# The helpers below let resume REBUILD the promotion rather than merely
+# preserve it, which additionally re-resolves the preference against the
+# CURRENT provider set and gives the honest "could not honour it" signal.
+
+
+def _normalize_model_role(model_role: str | list[str] | None) -> list[str]:
+    """Coerce a model_role declaration to the list form config stores."""
+    if not model_role:
+        return []
+    if isinstance(model_role, str):
+        return [model_role]
+    return [role for role in model_role if isinstance(role, str)]
+
+
+def _serialize_provider_preferences(raw: Any) -> list[dict[str, Any]]:
+    """Return the durable, full ordered preference chain without mutating it."""
+    if not raw:
+        return []
+    serialized: list[dict[str, Any]] = []
+    for entry in raw:
+        if isinstance(entry, dict):
+            serialized.append(copy.deepcopy(entry))
+        elif callable(getattr(entry, "to_dict", None)):
+            serialized.append(copy.deepcopy(entry.to_dict()))
+    return serialized
+
+
+def _coerce_provider_preferences(raw: Any) -> list:
+    """Coerce persisted/passed preferences to ProviderPreference objects.
+
+    Accepts the dict form (how preferences are persisted in session metadata)
+    and already-constructed ProviderPreference objects (how a caller passes
+    them). Malformed entries are dropped with a warning rather than taking
+    down a resume -- a broken preference must not make a session unresumable.
+    """
+    if not raw:
+        return []
+
+    from amplifier_foundation.spawn_utils import ProviderPreference
+
+    coerced: list = []
+    for index, entry in enumerate(raw):
+        if isinstance(entry, ProviderPreference):
+            coerced.append(entry)
+            continue
+        if isinstance(entry, dict):
+            try:
+                coerced.append(ProviderPreference.from_dict(entry))
+            except ValueError:
+                logger.warning(
+                    "Skipping malformed provider preference at index %d "
+                    "(type=%s; reason=validation_error).",
+                    index,
+                    type(entry).__name__,
+                )
+            continue
+        logger.warning(
+            "Skipping unusable provider preference at index %d (type=%s).",
+            index,
+            type(entry).__name__,
+        )
+    return coerced
+
+
+def _provider_entry_keys(entry: dict) -> set[str]:
+    """Every name a preference may use to refer to this provider entry.
+
+    Mirrors foundation's _build_provider_lookup: module id, the id-less short
+    name ("provider-anthropic" -> "anthropic"), and the instance id.
+    """
+    module = entry.get("module") or ""
+    keys = {module, module.replace("provider-", "")}
+    instance_id = entry.get("id")
+    if instance_id:
+        keys.add(instance_id)
+    return {k for k in keys if k}
+
+
+def _legacy_resolution_is_verified(providers: list, preferences: list) -> bool:
+    """Return whether an older Foundation's outcome is independently verifiable.
+
+    Pre-diagnostics Foundation versions cannot distinguish a matching provider
+    from a failed catalog/auth lookup for a glob. Concrete preferences are the
+    sole exception: the mounted provider, model, and priority can be checked
+    directly without inferring why Foundation selected it.
+    """
+    if not preferences or any(
+        not isinstance(preference.provider, str)
+        or not isinstance(preference.model, str)
+        or any(character in preference.model for character in "*?[")
+        for preference in preferences
+    ):
+        return False
+
+    for entry in providers or []:
+        if not isinstance(entry, dict):
+            continue
+        config = entry.get("config") or {}
+        if config.get("priority") != 0:
+            continue
+        for preference in preferences:
+            if (
+                preference.provider in _provider_entry_keys(entry)
+                and config.get("default_model") == preference.model
+            ):
+                return True
+    return False
+
+
+def _effective_provider(providers: list) -> dict | None:
+    """The entry the session will actually resolve: lowest priority number.
+
+    Used to name what a leg LANDED on when a promotion could not be honoured.
+    Ties resolve to the first entry, matching mount-plan ordering.
+    """
+    best: dict | None = None
+    best_priority: float | None = None
+    for entry in providers or []:
+        if not isinstance(entry, dict):
+            continue
+        priority = (entry.get("config") or {}).get("priority")
+        if not isinstance(priority, (int, float)) or isinstance(priority, bool):
+            continue
+        if best_priority is None or priority < best_priority:
+            best, best_priority = entry, priority
+    if best is None and providers:
+        first = providers[0]
+        return first if isinstance(first, dict) else None
+    return best
+
+
+async def _apply_provider_preferences(
+    config: dict,
+    preferences: list,
+    coordinator: Any,
+) -> tuple[dict, list[Any] | None]:
+    """Call Foundation's resolver, opting into its diagnostics when available.
+
+    CLI releases supported before Foundation's diagnostics sink remain usable.
+    The compatibility decision is based on the callable's inspected signature,
+    never by swallowing an unrelated ``TypeError`` raised inside Foundation.
+
+    Release gate: retain this legacy branch until Foundation's diagnostics
+    contract has merged and the manager refreshes ``uv.lock``. Do not pin an
+    unmerged Foundation source in this package to bypass that release gate.
+    """
+    from amplifier_foundation import apply_provider_preferences_with_resolution
+
+    parameters = inspect.signature(
+        apply_provider_preferences_with_resolution
+    ).parameters.values()
+    supports_diagnostics = any(
+        parameter.name == "diagnostics"
+        or parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters
+    )
+    diagnostics: list[Any] | None = [] if supports_diagnostics else None
+    if diagnostics is None:
+        return (
+            await apply_provider_preferences_with_resolution(
+                config, preferences, coordinator
+            ),
+            None,
+        )
+    return (
+        await apply_provider_preferences_with_resolution(
+            config, preferences, coordinator, diagnostics=diagnostics
+        ),
+        diagnostics,
+    )
+
+
+def _preference_failure(
+    diagnostics: list[Any] | None,
+    providers: list,
+    preferences: list,
+) -> dict[str, Any] | None:
+    """Describe an unresolved preference chain, or ``None`` after success."""
+    if diagnostics is not None:
+        if any(getattr(result, "status", None) == "resolved" for result in diagnostics):
+            return None
+        terminal = diagnostics[-1] if diagnostics else None
+        statuses = [
+            getattr(result, "status", None) for result in diagnostics if result is not None
+        ]
+        if statuses and all(status == "provider_not_mounted" for status in statuses):
+            reason = "preferred_provider_not_mounted"
+        elif getattr(terminal, "status", None):
+            reason = terminal.status
+        else:
+            reason = "provider_preferences_unresolved"
+    else:
+        # Older Foundation has no result diagnostics. Never infer a glob
+        # resolution from priority alone: it can hide an unavailable catalog or
+        # authentication failure. Exact preferences can be verified from the
+        # resulting provider/model/priority tuple; every other case gets one
+        # honest CLI diagnostic instead of a false success or absence claim.
+        if _legacy_resolution_is_verified(providers, preferences):
+            return None
+        # Absence from the plan is knowable without a model catalog. Only
+        # resolution for a present provider needs the legacy uncertainty label.
+        wanted = {pref.provider for pref in preferences}
+        present = any(
+            _provider_entry_keys(entry) & wanted
+            for entry in providers or []
+            if isinstance(entry, dict)
+        )
+        reason = (
+            "legacy_resolution_unverified"
+            if present
+            else "preferred_provider_not_mounted"
+        )
+
+    landed = _effective_provider(providers)
+    return {
+        "reason": reason,
+        "provider": (landed or {}).get("module"),
+        "model": ((landed or {}).get("config") or {}).get("default_model"),
+    }
+
+
+def _provider_override_configs(overrides: Any) -> dict[str, dict[str, Any]]:
+    """Index live provider overrides by both module and instance identity."""
+    result: dict[str, dict[str, Any]] = {}
+    for override in overrides or []:
+        if not isinstance(override, dict) or not isinstance(
+            override.get("config"), dict
+        ):
+            continue
+        for key in (override.get("module"), override.get("id")):
+            if isinstance(key, str):
+                result[key] = override["config"]
+    return result
+
+
+def _refresh_section_redacted_secrets(
+    section: Any,
+    config_overrides: dict[str, Any],
+    *,
+    provider_overrides: dict[str, dict[str, Any]] | None = None,
+    notification_overrides: dict[str, dict[str, Any]] | None = None,
+) -> Any:
+    """Restore redacted secret leaves in one active or registered module list."""
+    if not isinstance(section, list):
+        return section
+
+    from amplifier_app_cli.runtime.config import restore_redacted_secret_values
+
+    refreshed: list[Any] = []
+    changed = False
+    for item in section:
+        if not isinstance(item, dict) or not isinstance(item.get("config"), dict):
+            refreshed.append(item)
+            continue
+        module = item.get("module")
+        identities = (item.get("id"), module)
+        live_configs: list[dict[str, Any]] = []
+        if isinstance(module, str) and isinstance(config_overrides.get(module), dict):
+            live_configs.append(config_overrides[module])
+        for mapping in (provider_overrides, notification_overrides):
+            if mapping:
+                for identity in identities:
+                    if isinstance(identity, str) and isinstance(mapping.get(identity), dict):
+                        live_configs.append(mapping[identity])
+
+        config = item["config"]
+        for live_config in live_configs:
+            config = restore_redacted_secret_values(config, live_config)
+        if config != item["config"]:
+            refreshed.append({**item, "config": config})
+            changed = True
+        else:
+            refreshed.append(item)
+    return refreshed if changed else section
+
+
+def _refresh_registered_agent_secrets(
+    agents: Any,
+    config_overrides: dict[str, Any],
+    provider_overrides: dict[str, dict[str, Any]],
+    notification_overrides: dict[str, dict[str, Any]],
+) -> Any:
+    """Refresh registered agents recursively without adding absent modules."""
+    if not isinstance(agents, dict):
+        return agents
+    result: dict[str, Any] = {}
+    changed = False
+    for name, agent_config in agents.items():
+        if not isinstance(agent_config, dict):
+            result[name] = agent_config
+            continue
+        refreshed = agent_config
+        for section_name in ("providers", "tools", "hooks"):
+            section = refreshed.get(section_name)
+            new_section = _refresh_section_redacted_secrets(
+                section,
+                config_overrides,
+                provider_overrides=(
+                    provider_overrides if section_name == "providers" else None
+                ),
+                notification_overrides=(
+                    notification_overrides if section_name == "hooks" else None
+                ),
+            )
+            if new_section is not section:
+                refreshed = {**refreshed, section_name: new_section}
+        nested = _refresh_registered_agent_secrets(
+            refreshed.get("agents"),
+            config_overrides,
+            provider_overrides,
+            notification_overrides,
+        )
+        if nested is not refreshed.get("agents"):
+            refreshed = {**refreshed, "agents": nested}
+        result[name] = refreshed
+        changed = changed or refreshed is not agent_config
+    return result if changed else agents
+
+
 async def resume_sub_session(
     sub_session_id: str,
     instruction: str,
     parent_session: AmplifierSession | None = None,
+    provider_preferences: list | None = None,
+    model_role: str | list[str] | None = None,
 ) -> dict:
     """Resume existing sub-session for multi-turn engagement.
 
@@ -836,6 +2040,16 @@ async def resume_sub_session(
     Args:
         sub_session_id: ID of existing sub-session to resume
         instruction: Follow-up instruction to execute
+        parent_session: Optional parent session (supplies the coordinator used
+            to resolve glob model patterns, and a working_dir fallback)
+        provider_preferences: Optional ordered list of ProviderPreference
+            objects (or their dict form), mirroring spawn_sub_session. When
+            omitted, preferences are recovered from the persisted session --
+            first the agent overlay, then the mount plan -- so a caller that
+            has not yet been taught to thread them still keeps its promotion.
+        model_role: Optional model_role declaration to carry onto the resumed
+            leg, so its routing hook resolves the SAME role the spawn leg was
+            given rather than falling back to settings priority.
 
     Returns:
         Dict with "output" (response) and "session_id" (same ID)
@@ -854,8 +2068,21 @@ async def resume_sub_session(
     store = SessionStore()
 
     if not store.exists(sub_session_id):
+        # NOT RESUMABLE -- say so, and say what to do instead.
+        #
+        # Mid-run checkpointing (see _install_transcript_checkpoint) means a
+        # normally-spawned sub-session is present in SessionStore from before
+        # its first provider call, so reaching here means one of: the
+        # subprocess spawn path (which returns before any checkpointing),
+        # checkpointing explicitly disabled via
+        # AMPLIFIER_SPAWN_CHECKPOINT_INTERVAL_S, an expired/pruned session, or
+        # an id that never existed. In every one of those cases the correct
+        # caller move is the same and it is NOT "retry the resume" -- so the
+        # message names it rather than leaving the caller to infer it.
         raise FileNotFoundError(
-            f"Sub-session '{sub_session_id}' not found. Session may have expired or was never created."
+            f"Sub-session '{sub_session_id}' not found. Session may have expired or was never created. "
+            f"This session is NOT resumable -- re-delegate to start a fresh session instead of retrying "
+            f"the resume."
         )
 
     try:
@@ -866,49 +2093,243 @@ async def resume_sub_session(
         ) from e
 
     # Extract reconstruction data
-    merged_config = metadata.get("config")
-    if not merged_config:
+    persisted_config = metadata.get("config")
+    if not persisted_config:
         raise RuntimeError(
             f"Corrupted session metadata for '{sub_session_id}'. Cannot reconstruct session without config."
         )
-
-    # --- Credential refresh ---------------------------------------------------
-    # On-disk metadata has API keys redacted to "[REDACTED]" (security fix in
-    # SessionStore._save_metadata).  Re-derive live provider credentials from
-    # user settings + environment variables — the same pipeline that runs at
-    # root-session startup — and splice them back into the loaded config before
-    # creating the session.
-    # --------------------------------------------------------------------------
-    if merged_config.get("providers"):
-        from amplifier_app_cli.lib.settings import AppSettings
-        from amplifier_app_cli.runtime.config import (
-            _apply_provider_overrides,
-            _map_id_to_instance_id,
-            expand_env_vars,
-        )
-
-        # SECURITY: trusted_only=True — resume must not assume a clean working
-        # directory.  Credential refresh reads only trusted scopes (global +
-        # session); a folder-origin provider entry (e.g. one carrying a
-        # code-introducing `source:`) must never be merged into a resumed
-        # session's provider config.  Mirrors the prepare-path defense in
-        # runtime/config.py (trusted_only=True for source extraction; source
-        # stripped from the full-merge policy read).
-        _live_overrides = AppSettings().get_provider_overrides(trusted_only=True)
-        if _live_overrides:
-            _refreshed = _apply_provider_overrides(
-                merged_config["providers"], _live_overrides
-            )
-            _refreshed = _map_id_to_instance_id(_refreshed)
-            merged_config = expand_env_vars({**merged_config, "providers": _refreshed})
-            logger.debug(
-                "Refreshed credentials for %d provider(s) at resume time",
-                len(_refreshed),
-            )
+    # Never mutate the object SessionStore returned.  Tests and callers may
+    # retain it, and resume-specific credential hydration belongs only to this
+    # reconstructed child.
+    merged_config = copy.deepcopy(persisted_config)
 
     parent_id = metadata.get("parent_id")
     agent_name = metadata.get("agent_name", "unknown")
     trace_id = metadata.get("trace_id")
+    if agent_name == "self" and not _load_system_prompt_snapshot(metadata):
+        raise RuntimeError(
+            f"Cannot resume self-delegated sub-session '{sub_session_id}': its "
+            "persisted base-prompt snapshot is missing or invalid, so its "
+            "historical root identity cannot be reconstructed safely. Start a "
+            "new self delegation instead."
+        )
+
+    # --- Credential refresh ---------------------------------------------------
+    # On-disk metadata has secrets (provider api_keys, and hook/destination
+    # secrets like the context-intelligence hook's private destination
+    # api_key) redacted to "[REDACTED]" (security fix in
+    # SessionStore._save_metadata -> redact_secrets()).
+    #
+    # redact_secrets() builds a NEW dict and never mutates its input, so it
+    # only ever touches the PERSISTED snapshot -- the live parent session
+    # config held in memory is never poisoned. That's why a FRESH spawn
+    # (spawn_sub_session, which merges from parent_session.config above) is
+    # unaffected: it always carries real credentials.
+    #
+    # RESUME is different: `merged_config` here was loaded straight from the
+    # redacted on-disk snapshot (metadata["config"]), so EVERY section that
+    # can carry a secret must be re-derived from live settings + environment
+    # before session creation -- the same pipeline that assembles the ROOT
+    # session config in runtime/config.py:resolve_bundle_config() (provider
+    # overrides, then hook overrides, then env-var expansion) -- just applied
+    # to the loaded snapshot instead of a freshly prepared bundle.
+    # --------------------------------------------------------------------------
+    if any(
+        merged_config.get(section)
+        for section in ("providers", "tools", "hooks", "agents")
+    ):
+        from amplifier_app_cli.lib.settings import AppSettings
+        from amplifier_app_cli.runtime.config import (
+            expand_env_vars,
+        )
+
+        _live_settings = AppSettings()
+        _config_overrides_raw = _live_settings.get_config_overrides()
+        _config_overrides = (
+            _config_overrides_raw
+            if isinstance(_config_overrides_raw, dict)
+            else {}
+        )
+        # SECURITY: trusted_only=True — resume must not assume a clean working
+        # directory. Credential refresh reads provider overrides only from
+        # trusted scopes (global + session) so a folder-origin provider entry
+        # is never consulted at resume time.
+        _provider_overrides = _provider_override_configs(
+            _live_settings.get_provider_overrides(trusted_only=True)
+        )
+        _notification_overrides = _provider_override_configs(
+            _live_settings.get_notification_hook_overrides()
+        )
+
+        _refreshed_config = dict(merged_config)
+        for _section_name in ("providers", "tools", "hooks"):
+            _section = merged_config.get(_section_name)
+            _new_section = _refresh_section_redacted_secrets(
+                _section,
+                _config_overrides,
+                provider_overrides=(
+                    _provider_overrides
+                    if _section_name == "providers"
+                    else None
+                ),
+                notification_overrides=(
+                    _notification_overrides if _section_name == "hooks" else None
+                ),
+            )
+            if _new_section is not _section:
+                _refreshed_config[_section_name] = _new_section
+
+        _new_agents = _refresh_registered_agent_secrets(
+            merged_config.get("agents"),
+            _config_overrides,
+            _provider_overrides,
+            _notification_overrides,
+        )
+        if _new_agents is not merged_config.get("agents"):
+            _refreshed_config["agents"] = _new_agents
+        merged_config = _refreshed_config
+
+        # Live secret values may be ${ENV} placeholders.  Expand after
+        # restoration, once, without importing any module absent from the
+        # persisted plan.
+        merged_config = expand_env_vars(merged_config)
+
+        # Fail-loud guard: if a secret-bearing field STILL reads the
+        # redaction sentinel after the refresh above, no live override
+        # existed to restore it (e.g. the secret was baked into the bundle
+        # definition itself rather than sourced from settings.yaml).
+        # Do NOT silently mount "[REDACTED]" as if it were a usable value --
+        # that is exactly how a resumed sub-session ends up sending
+        # `Bearer [REDACTED]` and getting a genuine-looking 401 that masks
+        # the real cause. Leave the sentinel in place (a downstream guard at
+        # header-assembly time is expected to reject/disable it rather than
+        # send it) and log loudly so the gap is visible, not swallowed.
+        #
+        # Scan the ENTIRE merged config, not just hooks. The same silent-
+        # sentinel failure mode exists wherever a secret can live: a provider
+        # entry with no matching live override keeps its redacted key, tools
+        # are re-hydrated on resume, and any of these can also appear
+        # agent-scoped under agents[*]. _find_redacted_values already recurses
+        # arbitrary structures, so pointing it at the whole config closes the
+        # gap at no extra cost.
+        _redacted_paths = _find_redacted_values(merged_config)
+        if _redacted_paths:
+            _active_paths = [
+                path for path in _redacted_paths if not path.startswith(".agents.")
+            ]
+            _dormant_agent_paths = [
+                path for path in _redacted_paths if path.startswith(".agents.")
+            ]
+            logger.warning(
+                "Sub-session %s: credential refresh left %d active config "
+                "field(s) and %d dormant registered-agent field(s) redacted "
+                "(no matching usable live value): active=%s dormant_agents=%s.",
+                sub_session_id,
+                len(_active_paths),
+                len(_dormant_agent_paths),
+                _active_paths,
+                _dormant_agent_paths,
+            )
+
+    # --- Rebuild the provider promotion --------------------------------------
+    # The spawn path applies model_role/provider_preferences here (see
+    # spawn_sub_session's "Apply provider preferences" block). Resume now does
+    # the same, so every leg of a delegate resolves the same way instead of
+    # inheriting whatever survived persistence. See the module-level comment
+    # above _normalize_model_role for the measured defect this closes.
+    _resume_agent_overlay = metadata.get("agent_overlay") or {}
+
+    if model_role:
+        # Carry the caller's role onto the resumed leg so its routing hook
+        # resolves the SAME role the spawn leg was given.
+        merged_config = {
+            **merged_config,
+            "model_role": _normalize_model_role(model_role),
+        }
+
+    # Precedence: current caller > persisted caller override > original agent
+    # overlay > legacy saved mount plan.  ``caller_provider_preferences`` is
+    # intentionally separate from the agent overlay so one turn's caller
+    # routing never rewrites the agent definition used by future children.
+    _resume_preferences = _coerce_provider_preferences(provider_preferences)
+    _preferences_source = "caller"
+    if not _resume_preferences:
+        _resume_preferences = _coerce_provider_preferences(
+            metadata.get("caller_provider_preferences")
+        )
+        _preferences_source = "persisted_caller"
+    if not _resume_preferences:
+        _resume_preferences = _coerce_provider_preferences(
+            _resume_agent_overlay.get("provider_preferences")
+        )
+        _preferences_source = "agent_overlay"
+    if not _resume_preferences:
+        _resume_preferences = _coerce_provider_preferences(
+            merged_config.get("provider_preferences")
+        )
+        _preferences_source = "persisted_config"
+
+    _canonical_resume_preferences = _serialize_provider_preferences(
+        _resume_preferences
+    )
+    if _canonical_resume_preferences:
+        merged_config = {
+            **merged_config,
+            "provider_preferences": _canonical_resume_preferences,
+        }
+    else:
+        merged_config = dict(merged_config)
+        merged_config.pop("provider_preferences", None)
+
+    # An explicit resume override becomes the persisted caller override for
+    # the next cold resume.  Do not replace it with an agent default merely
+    # because this leg happened to use that recovery source.
+    _explicit_resume_preferences = _serialize_provider_preferences(
+        provider_preferences
+    )
+    if _explicit_resume_preferences:
+        metadata["caller_provider_preferences"] = _explicit_resume_preferences
+
+    _promotion_fallback: dict | None = None
+    if _resume_preferences:
+        # parent_session may be absent for a cold/root resume. Foundation's
+        # result diagnostics distinguish that a mounted provider's model
+        # catalog was unavailable from a provider that was absent entirely.
+        _resume_coordinator = (
+            parent_session.coordinator if parent_session is not None else None
+        )
+        merged_config, _resolution_diagnostics = await _apply_provider_preferences(
+            merged_config, _resume_preferences, _resume_coordinator
+        )
+
+        _failure = _preference_failure(
+            _resolution_diagnostics,
+            merged_config.get("providers") or [],
+            _resume_preferences,
+        )
+        if _failure is None:
+            logger.debug(
+                "Sub-session %s: re-applied provider promotion on resume "
+                "(preferences from %s)",
+                sub_session_id,
+                _preferences_source,
+            )
+        else:
+            _promotion_fallback = {
+                "session_id": sub_session_id,
+                "agent_name": agent_name,
+                "preferences_source": _preferences_source,
+                "requested": [
+                    {"provider": preference.provider, "model": preference.model}
+                    for preference in _resume_preferences
+                ],
+                **_failure,
+            }
+
+    # Persist the reconstructed mount plan, including a current explicit
+    # caller chain and any resolved promotion. Otherwise a later cold resume
+    # sees the previous config chain even though caller metadata was updated.
+    metadata["config"] = merged_config
 
     # Sub-session resume creates fresh UX systems. Parent UX context (approval history,
     # display state) is not preserved across resume. This is acceptable because:
@@ -981,6 +2402,25 @@ async def resume_sub_session(
         resolver = create_foundation_resolver()
     await child_session.coordinator.mount("module-source-resolver", resolver)
 
+    # Working directory - register BEFORE initialize() so any module reading it
+    # while mounting or in on_session_ready (both run during initialize()) sees
+    # the capability. This affects ANY module, not just hooks.
+    # Prefer the value saved in metadata at original spawn time, then fall back
+    # to the parent's working_dir if a parent session was supplied, and finally
+    # to cwd — so the capability is never absent/empty.
+    _child_resume_working_dir = (
+        metadata.get("working_dir")
+        or (
+            parent_session.coordinator.get_capability("session.working_dir")
+            if parent_session is not None
+            else None
+        )
+        or str(Path.cwd().resolve())
+    )
+    child_session.coordinator.register_capability(
+        "session.working_dir", _child_resume_working_dir
+    )
+
     # Initialize session (mounts modules per config)
     # Now the resolver is available for loading modules with source: directives
     await child_session.initialize()
@@ -1014,14 +2454,6 @@ async def resume_sub_session(
     child_session.coordinator.register_capability(
         "self_delegation_depth", self_delegation_depth
     )
-
-    # Working directory - restore from metadata for consistent path resolution
-    # (critical for server/web deployments where process cwd differs from user's project)
-    saved_working_dir = metadata.get("working_dir")
-    if saved_working_dir:
-        child_session.coordinator.register_capability(
-            "session.working_dir", saved_working_dir
-        )
 
     # Register session spawning capabilities on resumed child session
     # This enables nested agent delegation (child can spawn grandchildren)
@@ -1057,11 +2489,22 @@ async def resume_sub_session(
             use_subprocess=use_subprocess,
         )
 
-    async def child_resume_capability(sub_session_id: str, instruction: str) -> dict:
+    async def child_resume_capability(
+        sub_session_id: str,
+        instruction: str,
+        provider_preferences: list | None = None,
+        model_role: str | list[str] | None = None,
+    ) -> dict:
+        # Kept in step with child_spawn_capability above: a caller that can
+        # pin a provider at spawn must be able to pin the same one on every
+        # subsequent leg. Both extras are optional so an older caller that
+        # still invokes (sub_session_id, instruction) keeps working unchanged.
         return await resume_sub_session(
             sub_session_id=sub_session_id,
             instruction=instruction,
             parent_session=child_session,
+            provider_preferences=provider_preferences,
+            model_role=model_role,
         )
 
     child_session.coordinator.register_capability(
@@ -1070,6 +2513,8 @@ async def resume_sub_session(
     child_session.coordinator.register_capability(
         "session.resume", child_resume_capability
     )
+    # Partial-output recovery for grandchildren that time out under this child.
+    child_session.coordinator.register_capability("session.partial", get_partial_output)
 
     # Approval provider (for hooks-approval module, if active)
     register_provider_fn = child_session.coordinator.get_capability(
@@ -1100,8 +2545,71 @@ async def resume_sub_session(
             },
         )
 
-    # Restore transcript to context
+        # A promotion that could not be honoured is REPORTED, never silent.
+        # Emitted here rather than at merge time because the hook registry
+        # only exists once the session is initialized. The payload names the
+        # cause AND the provider/model the leg actually landed on, so an
+        # observer can tell "the pin was refused" from "the pin was wiped" --
+        # the distinction the rc0 archive had no way to make.
+        if _promotion_fallback:
+            await hooks.emit("provider:fallback", _promotion_fallback)
+    if _promotion_fallback:
+        logger.warning(
+            "Sub-session %s: provider preference chain was unresolved "
+            "(reason=%s); selected provider=%s model=%s.",
+            sub_session_id,
+            _promotion_fallback["reason"],
+            _promotion_fallback["provider"],
+            _promotion_fallback["model"],
+        )
+
+    # Restore the resolved frozen snapshot first.  Old named children did not
+    # persist one, so retain their overlay/config reconstruction fallback.
+    # Do not manufacture an empty factory: a legacy static context may still
+    # provide a system message outside the unavailable reconstruction source.
     context = child_session.coordinator.get("context")
+    resume_base_prompt = _load_system_prompt_snapshot(metadata)
+    if not resume_base_prompt and agent_name != "self":
+        agent_overlay = metadata.get("agent_overlay") or {}
+        resume_system_instruction = agent_overlay.get(
+            "instruction"
+        ) or agent_overlay.get("system", {}).get("instruction")
+        if not resume_system_instruction:
+            _resume_agents_cfg = merged_config.get("agents") or {}
+            _resume_agent_decl = _resume_agents_cfg.get(agent_name) or {}
+            resume_system_instruction = _resume_agent_decl.get(
+                "instruction"
+            ) or _resume_agent_decl.get("system", {}).get("instruction")
+        if resume_system_instruction:
+            resume_base_prompt = await _expand_system_instruction(
+                resume_system_instruction, child_session
+            )
+            metadata[SYSTEM_PROMPT_SNAPSHOT_KEY] = {
+                "schema": SYSTEM_PROMPT_SNAPSHOT_SCHEMA,
+                "content": resume_base_prompt,
+            }
+
+    if resume_base_prompt:
+        if await _install_frozen_system_prompt(context, resume_base_prompt):
+            _register_frozen_base_system_prompt_builder(
+                child_session, resume_base_prompt
+            )
+        else:
+            logger.warning(
+                "Resumed sub-session %s has no system-prompt installation "
+                "surface; resolved base prompt will not be installed.",
+                sub_session_id,
+            )
+    else:
+        logger.warning(
+            "Sub-session %s (agent=%s): no persisted base-prompt snapshot or "
+            "legacy named instruction is reconstructable. Preserving existing "
+            "context behavior without installing an empty system-prompt factory.",
+            sub_session_id,
+            agent_name,
+        )
+
+    # Restore transcript to context
     if context and hasattr(context, "add_message"):
         for message in transcript:
             await context.add_message(message)
@@ -1129,6 +2637,10 @@ async def resume_sub_session(
             name="_spawn_capture",
         )
 
+    # Accumulate assistant text as it is produced, so a delegate killed by
+    # tool-delegate's wall-clock timeout still has recoverable output.
+    partial_record, unregister_partial = _open_partial(sub_session_id, hooks)
+
     # Wire up cancellation propagation if parent session provided
     # Enables graceful Ctrl+C to stop the child after its current tool call
     if parent_session is not None:
@@ -1145,31 +2657,42 @@ async def resume_sub_session(
     # Expand @-mentions in the resumed instruction (consistent with spawn path).
     # Content lands inline as <context_file> XML blocks prepended to the instruction.
     if instruction:
-        _resume_resolver = child_session.coordinator.get_capability("mention_resolver")
-        if _resume_resolver is not None:
-            from amplifier_foundation.mentions import expand_mentions_in_instruction
+        instruction = await _expand_system_instruction(instruction, child_session)
 
-            _resume_dedup = child_session.coordinator.get_capability(
-                "mention_deduplicator"
-            )
-            _resume_wd = child_session.coordinator.get_capability("session.working_dir")
-            _resume_rel = Path(_resume_wd) if _resume_wd else Path.cwd()
-            instruction = await expand_mentions_in_instruction(
-                instruction,
-                resolver=_resume_resolver,
-                deduplicator=_resume_dedup,
-                relative_to=_resume_rel,
-            )
+    # Checkpoint the transcript DURING the run so a wall-clock timeout on this
+    # resume does not discard the turn (same defect, same fix, as the spawn
+    # path above). Installed AFTER the transcript restore so the first
+    # checkpoint carries the full history, not an empty list. No immediate
+    # write: the store already holds this session, and the resume path adds
+    # nothing to the transcript until the first provider call.
+    unregister_checkpoint = await _install_transcript_checkpoint(
+        child_session, store, sub_session_id, metadata, write_now=False
+    )
 
     # Execute new instruction with full context; cleanup MUST run even on CancelledError
+    #
+    # NOTE: the `except BaseException` below is synchronous only -- see the
+    # spawn path's note. The cancellation path must stay free of any await.
     try:
         try:
             response = await child_session.execute(instruction)
+        except BaseException:
+            # Timed out or cancelled: the agent's own partial text stays
+            # published for the delegate tool to read.
+            # Synchronous only -- see _seal_partial.
+            _seal_partial(sub_session_id, partial_record)
+            raise
+        else:
+            _discard_partial(sub_session_id)
         finally:
             if unregister_hook:
                 unregister_hook()
+            if unregister_partial:
+                unregister_partial()
+            unregister_checkpoint()
 
         # Update state for next resumption
+        metadata["status"] = "complete"
         updated_transcript = await context.get_messages() if context else []
         metadata["turn_count"] = len(updated_transcript)
         metadata["last_updated"] = datetime.now(UTC).isoformat()

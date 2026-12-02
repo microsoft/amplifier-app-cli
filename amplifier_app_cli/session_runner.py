@@ -14,6 +14,7 @@ The canonical initialization order (enforced by this module):
 5. Register mention handling capability
 6. Register session spawning capability
 7. Restore transcript (resume only)
+7.5. Restore cumulative session cost (resume only)
 8. Register approval provider
 
 Philosophy:
@@ -25,9 +26,11 @@ Philosophy:
 from __future__ import annotations
 
 import logging
+import os
 import sys
 import uuid
 from collections import Counter
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from dataclasses import field
 from pathlib import Path
@@ -47,6 +50,55 @@ if TYPE_CHECKING:
     from rich.console import Console
 
 logger = logging.getLogger(__name__)
+
+
+async def repair_transcript_if_needed(
+    session: AmplifierSession, save_session: Callable[[], Awaitable[Any]]
+) -> None:
+    """Apply Foundation's best-effort repair, then persist before dispatch.
+
+    Unsafe associations may remain broken; Foundation owns that decision.
+    A failed checkpoint must propagate rather than dispatch an unsaved repair.
+    """
+    try:
+        context = session.coordinator.get("context")
+        if (
+            not context
+            or not hasattr(context, "get_messages")
+            or not hasattr(context, "set_messages")
+        ):
+            return
+
+        messages = await context.get_messages()
+        if not messages:
+            return
+
+        from amplifier_foundation.session import (
+            diagnose_transcript,
+            repair_transcript,
+        )
+
+        diagnosis = diagnose_transcript(messages)
+        if diagnosis["status"] != "broken":
+            return
+
+        failure_modes = diagnosis.get("failure_modes", [])
+        orphan_ids = diagnosis.get("orphaned_tool_ids", [])
+        repaired = repair_transcript(messages, diagnosis)
+        await context.set_messages(repaired)
+    except Exception as exc:
+        # Foundation availability, diagnosis and context mutation are best-effort.
+        logger.debug("Pre-turn transcript repair failed: %s", exc)
+        return
+
+    # Deliberately outside the best-effort boundary, including ImportError and
+    # cancellation: never dispatch a repair whose persistence failed.
+    await save_session()
+    logger.warning(
+        "Pre-turn transcript repair: %s (orphaned tool calls: %s).",
+        ", ".join(failure_modes),
+        ", ".join(orphan_ids) if orphan_ids else "none",
+    )
 
 
 @dataclass
@@ -82,6 +134,24 @@ class SessionConfig:
     # Execution mode
     output_format: str = "text"  # text | json | json-trace
 
+    # Resolved execution mode ("chat" | "single"), recorded as invocation
+    # provenance on session:start.  This is the value AFTER prompt- and
+    # pipe-presence inference (commands/run.py), not the raw --mode flag: an
+    # interactive session launched without --mode would otherwise be recorded
+    # as "single".  None => recorded as "unknown", never guessed.
+    invocation_mode: str | None = None
+
+    # Only public CLI root entry points opt in.  Lower-level callers (notably
+    # child-spawn plumbing) retain their existing independent storage policy.
+    shared_root: bool = False
+    takeover: bool = False
+    handoff_timeout: float = 30.0
+
+    # A top-level CLI session obtains this through Foundation before its context
+    # is built.  Spawned children inherit a different root_session_id and never
+    # receive a shared writer handle.
+    root_state: Any = None
+
     @property
     def is_resume(self) -> bool:
         """True if this is resuming an existing session."""
@@ -97,10 +167,13 @@ class InitializedSession:
     config: SessionConfig
     store: SessionStore = field(default_factory=SessionStore)
     configurator: Any = None
+    root_state: Any = None
 
-    async def cleanup(self):
+    async def cleanup(self, *, release_ownership: bool = True):
         """Clean up session resources."""
         await self.session.cleanup()
+        if self.root_state is not None and release_ownership:
+            self.root_state.release()
 
 
 async def create_initialized_session(
@@ -159,6 +232,45 @@ async def create_initialized_session(
     # Step 2: Generate session ID if not provided
     session_id = config.session_id or str(uuid.uuid4())
 
+    # Acquire the one Foundation-owned writer capability before constructing
+    # provider context.  A child has an inherited, different root ID and is
+    # deliberately excluded.
+    inherited_root_id = config.config.get("root_session_id")
+    if (
+        config.shared_root
+        and config.root_state is None
+        and inherited_root_id in (None, session_id)
+    ):
+        from .shared_root_state import (
+            _shared_root_platform_supported,
+            shared_root_id_supported,
+            warn_windows_native_persistence,
+        )
+
+        if not _shared_root_platform_supported():
+            # Windows keeps its established local persistence.  It must not
+            # attempt a POSIX lock or present a native writer as shared.
+            warn_windows_native_persistence()
+            config.shared_root = False
+        elif not shared_root_id_supported(session_id):
+            # Native sessions historically allowed a wider ID vocabulary.
+            # Continue those old sessions locally rather than making an
+            # otherwise resumable transcript fail Foundation validation.
+            config.shared_root = False
+        else:
+            from .session_handoff import acquire_root
+            config.session_id = session_id
+            config.root_state = await acquire_root(config, console)
+            try:
+                shared_resume = config.root_state.read()
+                if shared_resume is not None:
+                    config.initial_transcript, shared_metadata = shared_resume
+                    config.config.setdefault("shared_root_metadata", shared_metadata)
+            except BaseException:
+                config.root_state.release()
+                config.root_state = None
+                raise
+
     # Set root session metadata once — propagates to all child sessions via config deep-merge.
     # Guards ensure values are only stamped on first creation (root session); child sessions
     # inherit parent values via config deep-merge and the guards prevent overwriting them.
@@ -190,13 +302,24 @@ async def create_initialized_session(
     display_system = CLIDisplaySystem()
 
     # Step 4: Create session (bundle mode only)
-    session = await _create_bundle_session(
-        config=config,
-        session_id=session_id,
-        approval_system=approval_system,
-        display_system=display_system,
-        console=console,
-    )
+    try:
+        session = await _create_bundle_session(
+            config=config,
+            session_id=session_id,
+            approval_system=approval_system,
+            display_system=display_system,
+            console=console,
+        )
+    except BaseException:
+        # No context was created successfully, so no session save is possible;
+        # release the just-acquired writer rather than leave a dead lock.
+        if config.root_state is not None:
+            config.root_state.release()
+            config.root_state = None
+        raise
+
+    if config.root_state is not None:
+        session.coordinator.register_capability("cli.shared_root_state", config.root_state)
 
     # Belt-and-suspenders: ensure session.config (== coordinator.config) carries the same
     # root-level metadata that was written into config.config above.  This matters because
@@ -226,17 +349,35 @@ async def create_initialized_session(
         )
 
     # Step 7: Restore transcript (resume only)
-    # NOTE: Transcript repair (orphaned tool calls, ordering violations) is handled
-    # by _repair_transcript_if_needed() in main.py, which runs before every LLM call.
-    # This covers both resume and mid-session Ctrl+C cases in a single code path.
+    # Initialization only restores history. Chat and headless host entry points
+    # call shared pre-turn repair and persist it before execution, once their
+    # save callbacks exist (including after mid-session interruptions).
     if config.is_resume and config.initial_transcript:
         transcript_to_restore = config.initial_transcript
 
         context = session.coordinator.get("context")
         if context and hasattr(context, "set_messages"):
-            # CRITICAL: create_session() already added a fresh system prompt.
-            # We need to preserve it because the transcript might have lost its system message
-            # during compaction (bug fixed in context-simple, but old sessions are affected).
+            # NOTE ON WHY ROOT RESUME IS SAFE FROM SYSTEM-PROMPT LOSS:
+            # create_session() (PreparedBundle, called before this function runs)
+            # already registered a system-prompt FACTORY via
+            # context.set_system_prompt_factory() -- it does not add a static
+            # system message to context.messages. get_messages_for_request()
+            # calls that factory fresh on every request, independent of
+            # self.messages, and context.set_messages() below only replaces
+            # self.messages -- it never touches the registered factory. So the
+            # factory keeps producing the system prompt on every subsequent
+            # request regardless of what this block does.
+            #
+            # The preserve/re-inject logic below is therefore DEAD CODE on the
+            # current factory-based path: context.get_messages() returns only
+            # self.messages, which never contains a system-role message in
+            # factory mode (the factory's output is injected ephemerally by
+            # get_messages_for_request(), never persisted) -- so
+            # `system_msgs` is always empty and `fresh_system_msg` stays None.
+            # It is kept only as a defensive fallback for a context module
+            # using the older add_message()-based static system message
+            # convention (pre-factory), where a real system message COULD
+            # live in self.messages and get lost by a transcript replace.
             fresh_system_msg = None
             if hasattr(context, "get_messages"):
                 current_msgs = await context.get_messages()
@@ -273,12 +414,74 @@ async def create_initialized_session(
                 "Context module lacks set_messages - transcript NOT restored"
             )
 
+    # Step 7.5: Restore cumulative session cost (resume only) - issue #284.
+    # Forks must be identified by their native fork turn, not parent_id alone:
+    # agent children have parents too, but never inherit root conversation cost.
+    # A fork's native root log may contain rewritten inherited activity, so it
+    # restores CI segments from their original owners only; ordinary resumes
+    # retain the old CI-then-native fallback for compatibility.
+    if config.is_resume:
+        from .cost_history import (
+            read_session_cost,
+            restore_fork_lineage_cost,
+            restore_session_cost,
+            session_events_path,
+        )
+
+        try:
+            session_dir = SessionStore().base_dir / session_id
+            from amplifier_foundation.session.history import SessionHistoryStore
+
+            metadata = SessionHistoryStore(session_dir).load_metadata()
+            if "forked_from_turn" in metadata:
+                result = restore_fork_lineage_cost(
+                    session.coordinator,
+                    session_id=session_id,
+                    session_dir=session_dir,
+                )
+                if result.incomplete:
+                    console.print(
+                        "[yellow]Warning:[/yellow] historical cost is incomplete. "
+                        "Available amounts are a partial subtotal."
+                        if result.total > 0
+                        else "[yellow]Warning:[/yellow] complete historical cost is unavailable. "
+                        "Do not treat missing cost as zero."
+                    )
+                    if config.verbose:
+                        logger.warning(
+                            "Incomplete fork cost history for %s: %s",
+                            session_id,
+                            ", ".join(result.diagnostics),
+                        )
+            else:
+                observation = read_session_cost(
+                    session_events_path(session_dir), session_id=session_id
+                )
+                restore_session_cost(
+                    session.coordinator, session_id, session_events_path(session_dir),
+                    observation=observation,
+                )
+                if observation.incomplete:
+                    console.print(
+                        "[yellow]Warning:[/yellow] historical cost is incomplete. "
+                        "Available amounts are a partial subtotal."
+                        if observation.total is not None and observation.total > 0
+                        else "[yellow]Warning:[/yellow] complete historical cost is unavailable. "
+                        "Do not treat missing cost as zero."
+                    )
+        except Exception:
+            logger.debug("Prior session cost restore skipped", exc_info=True)
+
     # Step 10: Register approval provider (app-layer policy)
     from .approval_provider import CLIApprovalProvider
+    from .stdin_arbiter import StdinArbiter
+
+    arbiter = StdinArbiter()
+    session.coordinator.register_capability("cli.stdin_arbiter", arbiter)
 
     register_provider = session.coordinator.get_capability("approval.register_provider")
     if register_provider:
-        approval_provider = CLIApprovalProvider(console)
+        approval_provider = CLIApprovalProvider(console, arbiter=arbiter)
         register_provider(approval_provider)
         logger.debug("Registered CLIApprovalProvider for interactive approvals")
 
@@ -289,7 +492,9 @@ async def create_initialized_session(
             from amplifier_foundation.configurator import SessionConfigurator
 
             configurator = SessionConfigurator(session, config.prepared_bundle)
-            app_settings = AppSettings()
+            from .project_utils import get_project_slug
+
+            app_settings = AppSettings().with_session(session_id, get_project_slug())
             merged = app_settings.get_merged_settings()
             configurator_settings = merged.get("configurator") or {}
             await configurator.apply_saved_settings(configurator_settings)
@@ -308,7 +513,9 @@ async def create_initialized_session(
         session=session,
         session_id=session_id,
         config=config,
+        store=SessionStore(),
         configurator=configurator,
+        root_state=config.root_state,
     )
 
 
@@ -337,6 +544,93 @@ def _inject_observability_events(prepared_bundle: "PreparedBundle") -> None:
     from amplifier_foundation import inject_additional_events
 
     inject_additional_events(prepared_bundle.mount_plan, _CLEANUP_EVENTS)
+
+
+# Names the session that launched this OS process, when the launcher is a
+# *different* process (an agent shelling out `amplifier run`, or foundation's
+# subprocess spawn).  In-process lineage is already carried end-to-end by
+# ``parent_id``; this covers only the cross-process case ``parent_id`` cannot
+# see.  The ``AMPLIFIER_`` prefix is on foundation's subprocess env allowlist,
+# so it propagates to children for free.  Unset => null, never a fabricated id.
+LAUNCHER_SESSION_ID_ENV = "AMPLIFIER_LAUNCHED_BY_SESSION_ID"
+
+# Bump only on a breaking change to the meaning of the fields below.
+INVOCATION_SCHEMA = 1
+
+
+def _fd_isatty(fd: int) -> bool:
+    """``os.isatty`` that cannot take a session down.
+
+    fd-level rather than ``sys.stdin.isatty()`` -- see dedicated_tty_input.py,
+    which already reasoned about this distinction: the fd is the thing that
+    actually matters, since sys.stdin can be swapped in-process.  A closed or
+    invalid fd (daemonised harness) reads as "not a tty", which is the truth.
+    """
+    try:
+        return os.isatty(fd)
+    except (OSError, ValueError):
+        return False
+
+
+def _build_invocation_metadata(mode: str | None) -> dict[str, Any]:
+    """Describe HOW this session was invoked, for provenance consumers.
+
+    Deliberately NOT recorded: argv / the full command line.  Prompt text,
+    ``--api-key ...``, and ``"$(cat token)"`` all land in argv, while
+    events.jsonl is a long-lived, greppable, exported artifact.  Raw config was
+    already moved *off* ``session:start`` onto the separate, redacted
+    ``session:config`` event -- adding an unredactable free-text field here
+    would reverse that.  The fields below answer the provenance question
+    without opening that hole.
+
+    This is a self-report, not a security control.  A harness that fills these
+    in dishonestly will be believed, exactly as one that declines to pass
+    ``parent_id`` is believed.  It defends against the overwhelmingly common
+    case -- a harness that never thought about provenance at all.
+
+    Args:
+        mode: The *resolved* execution mode ("chat" / "single"), i.e. the value
+            after prompt- and pipe-presence inference, not the raw ``--mode``
+            flag.  ``None`` when a caller did not state one -- recorded as
+            "unknown" rather than guessed, since a wrong mode is worse than an
+            absent one.
+    """
+    return {
+        "schema": INVOCATION_SCHEMA,
+        "mode": mode or "unknown",
+        "stdin_isatty": _fd_isatty(0),
+        "stdout_isatty": _fd_isatty(1),
+        "launched_by": "cli",
+        "launched_by_session_id": os.environ.get(LAUNCHER_SESSION_ID_ENV) or None,
+    }
+
+
+def _inject_invocation_metadata(
+    prepared_bundle: "PreparedBundle", *, mode: str | None
+) -> None:
+    """Record invocation provenance on the root session's mount plan.
+
+    Rides the kernel's existing ``session.metadata`` passthrough channel
+    (amplifier-core ``docs/specs/CONTRIBUTION_CHANNELS.md``), so this surfaces
+    at ``session:start`` as ``metadata.invocation`` and lands in events.jsonl
+    at ``data.metadata.invocation``.  No new event, no schema change, and no
+    change required in hooks-logging (``metadata`` is not a promoted key, so it
+    nests under ``data`` automatically).
+
+    Merges under the ``invocation`` key only: any other metadata a bundle or
+    caller already placed on the mount plan is left exactly as it was.
+
+    Args:
+        prepared_bundle: The PreparedBundle whose mount_plan will be updated
+            in-place.  Same ordering constraint as
+            ``_inject_observability_events``: must run after
+            inject_user_providers() (step 4b) and before create_session()
+            (step 4c), which is when the kernel reads session.metadata.
+        mode: Resolved execution mode -- see ``_build_invocation_metadata``.
+    """
+    session_section = prepared_bundle.mount_plan.setdefault("session", {})
+    metadata = session_section.setdefault("metadata", {})
+    metadata["invocation"] = _build_invocation_metadata(mode)
 
 
 async def _create_bundle_session(
@@ -379,6 +673,12 @@ async def _create_bundle_session(
     # config dict is populated when each hook module is mounted.
     _inject_observability_events(prepared_bundle)
 
+    # Step 4b-post: Record how this session was invoked, on the same mount plan
+    # and under the same ordering constraint. The kernel reads session.metadata
+    # when it builds the session:start payload, so this must land before
+    # create_session() below.
+    _inject_invocation_metadata(prepared_bundle, mode=config.invocation_mode)
+
     # Step 4c: Create session (foundation handles init internally)
     # Self-healing: The kernel intentionally swallows module load errors to be resilient.
     # If providers fail to load due to stale install state (missing dependencies),
@@ -412,6 +712,8 @@ async def _create_bundle_session(
                     session_id=session_id,
                     approval_system=approval_system,
                     display_system=display_system,
+                    session_cwd=Path.cwd(),  # CLI uses CWD for local @-mentions
+                    is_resumed=config.is_resume,  # Pass resume flag to kernel
                 )
                 # Warn if retry still has issues
                 if _should_attempt_self_healing(session, prepared_bundle):
@@ -432,7 +734,7 @@ async def _create_bundle_session(
     register_mention_handling(session)
 
     # Step 6: Register session spawning
-    register_session_spawning(session)
+    register_session_spawning(session, prepared_bundle=prepared_bundle)
 
     return session
 
@@ -462,7 +764,9 @@ def register_mention_handling(session: AmplifierSession) -> None:
     session.coordinator.register_capability("mention_resolver", mention_resolver)
 
 
-def register_session_spawning(session: AmplifierSession) -> None:
+def register_session_spawning(
+    session: AmplifierSession, prepared_bundle: Any | None = None
+) -> None:
     """Register session spawning capabilities for agent delegation.
 
     This is app-layer policy that enables kernel modules (like tool-task) to
@@ -471,10 +775,23 @@ def register_session_spawning(session: AmplifierSession) -> None:
     The capabilities registered:
     - session.spawn: Create new agent sub-session
     - session.resume: Resume existing sub-session
+    - session.partial: Recover a sub-session's preserved partial output after it
+      was cancelled or timed out (tool-delegate reads this to return an
+      incomplete-with-partial result instead of discarding the work)
 
     Args:
         session: The AmplifierSession to register capabilities on
+        prepared_bundle: Optional root PreparedBundle. When supplied, register
+            its clean public prompt-factory builder for in-process self
+            delegation before the standard spawning capabilities. Omitted for
+            backwards compatibility with external callers and child sessions.
     """
+    if prepared_bundle is not None:
+        from .session_spawner import register_base_system_prompt_builder
+
+        register_base_system_prompt_builder(session, prepared_bundle)
+
+    from .session_spawner import get_partial_output
     from .session_spawner import resume_sub_session
     from .session_spawner import spawn_sub_session
 
@@ -509,14 +826,26 @@ def register_session_spawning(session: AmplifierSession) -> None:
             use_subprocess=use_subprocess,
         )
 
-    async def resume_capability(sub_session_id: str, instruction: str) -> dict:
+    async def resume_capability(
+        sub_session_id: str,
+        instruction: str,
+        provider_preferences: list | None = None,
+        model_role: str | list[str] | None = None,
+    ) -> dict:
+        # Mirrors spawn_capability's provider_preferences: a delegate pinned
+        # to a provider at spawn must stay pinned on every subsequent leg.
+        # Both extras are optional, so a caller still invoking
+        # (sub_session_id, instruction) is unaffected.
         return await resume_sub_session(
             sub_session_id=sub_session_id,
             instruction=instruction,
+            provider_preferences=provider_preferences,
+            model_role=model_role,
         )
 
     session.coordinator.register_capability("session.spawn", spawn_capability)
     session.coordinator.register_capability("session.resume", resume_capability)
+    session.coordinator.register_capability("session.partial", get_partial_output)
 
 
 # =============================================================================
