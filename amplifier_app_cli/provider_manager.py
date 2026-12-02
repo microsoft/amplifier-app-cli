@@ -210,14 +210,18 @@ class ProviderManager:
             provider=provider_id, scope=scope, file=file_path, config=config
         )
 
-    def get_current_provider(self) -> ProviderInfo | None:
-        """Get currently active provider from merged config.
+    def get_current_provider(
+        self, *, trusted_only: bool = False
+    ) -> ProviderInfo | None:
+        """Get currently active provider from settings.
+
+        Args:
+            trusted_only: When True, inspect only trusted scopes (global + session).
 
         Returns:
             ProviderInfo with provider details and source, or None
         """
-        # Get providers from merged settings
-        providers = self._settings.get_provider_overrides()
+        providers = self._settings.get_provider_overrides(trusted_only=trusted_only)
 
         if providers:
             provider = providers[0]  # First provider

@@ -81,7 +81,7 @@ def _configured_provider_modules(
     modules = [active_module_id]
 
     try:
-        configured = config.get_provider_overrides()
+        configured = config.get_provider_overrides(trusted_only=True)
     except Exception as e:  # pragma: no cover - defensive, settings are best-effort
         logger.debug(f"Could not read configured providers: {e}")
         return modules
@@ -135,7 +135,7 @@ def check_first_run() -> bool:
     """
     config = create_config_manager()
     provider_mgr = ProviderManager(config)
-    current_provider = provider_mgr.get_current_provider()
+    current_provider = provider_mgr.get_current_provider(trusted_only=True)
 
     logger.debug(
         f"check_first_run: current_provider={current_provider.module_id if current_provider else None}"

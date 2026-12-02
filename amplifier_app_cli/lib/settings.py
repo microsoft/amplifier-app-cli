@@ -24,16 +24,36 @@ Scope = Literal["local", "project", "global", "session"]
 # Backward compatibility alias (OLD AppSettings used ScopeType without "session")
 ScopeType = Literal["local", "project", "global"]
 
-# Scopes that live OUTSIDE the working directory; only these may introduce or point
-# at code (module/bundle sources, source overrides, app/added bundle URIs).
-# project/local live inside the possibly-cloned working directory and must never do so.
-TRUSTED_CODE_SCOPES = ("global", "session")
+# Scopes that live OUTSIDE the working directory (`AMPLIFIER_HOME`).
+#
+# Folder-config rule ("Select, never define" — amplifier-support#267):
+#   - global + session scopes may define values, permissions, credentials,
+#     overrides, and code sources at runtime.
+#   - project + local scopes live inside the possibly-cloned working directory
+#     and at runtime may ONLY select by name from globally-approved items
+#     (`bundle.active` name not resolving into cwd; `routing.matrix` bare name)
+#     — never define config values, filesystem paths, overrides, or code sources.
+TRUSTED_SCOPES = ("global", "session")
+TRUSTED_CODE_SCOPES = TRUSTED_SCOPES
 
 # URI prefixes that the bundle loader (bundle_loader/prepare.py) loads DIRECTLY as
-# code, bypassing trusted bundle discovery. A bundle *selector* (bundle.active) using
-# one of these is code introduction, not a name -- so it is honored only from a
-# trusted scope (global/session), never from the project/local working directory.
+# code, bypassing trusted bundle discovery. Keep in sync with foundation's source
+# handlers and prepare.py's `uri_prefixes`. A bundle *selector* (bundle.active)
+# using one of these is code introduction, not a name -- so it is honored only
+# from a trusted scope (global/session), never from the project/local directory.
 BUNDLE_URI_PREFIXES = ("git+", "file://", "http://", "https://", "zip+")
+
+
+def _is_safe_matrix_selector(value: Any) -> bool:
+    """True when ``value`` is a bare matrix filename stem (no path or URI)."""
+    return (
+        isinstance(value, str)
+        and bool(value.strip())
+        and "/" not in value
+        and "\\" not in value
+        and ":" not in value
+        and ".." not in value
+    )
 
 
 def _name_resolves_into_cwd(name: str) -> bool:
@@ -658,18 +678,33 @@ class AppSettings:
 
     # ----- Routing settings -----
 
-    def get_routing_config(self) -> dict[str, Any]:
-        """Read routing: section from merged settings.
+    def get_routing_config(self, *, trusted_only: bool = False) -> dict[str, Any]:
+        """Read routing: section from settings.
 
         Expected structure:
             routing:
               matrix: balanced
               overrides:
                 coding: special-config
+
+        Args:
+            trusted_only: When True ("Select, never define"), start from trusted
+                scopes (global + session) and allow project/local scopes to
+                contribute ONLY a bare ``routing.matrix`` name selection — never
+                ``routing.overrides`` per-role value definitions or path/URI
+                strings.
         """
-        merged = self.get_merged_settings()
-        routing = merged.get("routing", {})
-        return routing if isinstance(routing, dict) else {}
+        merged_raw = self.get_merged_settings().get("routing", {})
+        merged = merged_raw if isinstance(merged_raw, dict) else {}
+        if not trusted_only:
+            return merged
+
+        trusted_raw = self.get_trusted_settings().get("routing", {})
+        result = dict(trusted_raw) if isinstance(trusted_raw, dict) else {}
+        matrix = merged.get("matrix")
+        if _is_safe_matrix_selector(matrix):
+            result["matrix"] = matrix
+        return result
 
     def set_routing_matrix(self, matrix_name: str, scope: Scope = "global") -> None:
         """Write routing: {matrix: <name>} to settings at specified scope.
@@ -684,7 +719,9 @@ class AppSettings:
 
     # ----- Notification settings (config.notifications) -----
 
-    def get_notification_config(self) -> dict[str, Any]:
+    def get_notification_config(
+        self, *, trusted_only: bool = False
+    ) -> dict[str, Any]:
         """Return merged notification config from config.notifications.
 
         Expected structure:
@@ -694,12 +731,19 @@ class AppSettings:
                   enabled: true
                 push:
                   enabled: true
+
+        Args:
+            trusted_only: When True, read only from trusted scopes (global + session).
         """
-        settings = self.get_merged_settings()
+        settings = (
+            self.get_trusted_settings() if trusted_only else self.get_merged_settings()
+        )
         notifications = settings.get("config", {}).get("notifications", {})
         return notifications if isinstance(notifications, dict) else {}
 
-    def get_notification_flags(self) -> NotificationFlags:
+    def get_notification_flags(
+        self, *, trusted_only: bool = False
+    ) -> NotificationFlags:
         """Resolve notification enablement into a single source of truth.
 
         Defaults are defined in exactly one place (here) so that the two
@@ -710,7 +754,7 @@ class AppSettings:
         ``push_enabled`` is ``True`` when EITHER ``push.enabled`` or
         ``ntfy.enabled`` is set — they are aliases at the enablement level.
         """
-        cfg = self.get_notification_config()
+        cfg = self.get_notification_config(trusted_only=trusted_only)
         desktop = cfg.get("desktop") or {}
         push = cfg.get("push") or {}
         ntfy = cfg.get("ntfy") or {}
@@ -724,7 +768,9 @@ class AppSettings:
             ),
         )
 
-    def get_notification_hook_overrides(self) -> list[dict[str, Any]]:
+    def get_notification_hook_overrides(
+        self, *, trusted_only: bool = False
+    ) -> list[dict[str, Any]]:
         """Return hook overrides derived from notification settings.
 
         Maps config.notifications.* settings to hook module configs. The
@@ -734,8 +780,8 @@ class AppSettings:
         construction. Field-level keys (preview_length, server, tags, etc.)
         are read from the raw config dicts here only once the flag says yes.
         """
-        cfg = self.get_notification_config()
-        flags = self.get_notification_flags()
+        cfg = self.get_notification_config(trusted_only=trusted_only)
+        flags = self.get_notification_flags(trusted_only=trusted_only)
         overrides: list[dict[str, Any]] = []
 
         # Desktop notifications — opt-in; hook override only emitted when
@@ -1135,7 +1181,11 @@ class AppSettings:
     # ----- Tool override settings (modules.tools) -----
 
     def get_tool_overrides(
-        self, session_id: str | None = None, project_slug: str | None = None
+        self,
+        session_id: str | None = None,
+        project_slug: str | None = None,
+        *,
+        trusted_only: bool = False,
     ) -> list[dict[str, Any]]:
         """Return merged tool overrides from modules.tools.
 
@@ -1144,8 +1194,13 @@ class AppSettings:
         Args:
             session_id: Optional session ID to include session-scoped settings
             project_slug: Optional project slug (required if session_id provided)
+            trusted_only: When True ("Select, never define"), read only from
+                trusted scopes (global + session) so a folder cannot widen
+                filesystem permissions or inject tool module sources.
         """
-        settings = self.get_merged_settings()
+        settings = (
+            self.get_trusted_settings() if trusted_only else self.get_merged_settings()
+        )
         tools = settings.get("modules", {}).get("tools", [])
 
         # Also check session-scoped settings if session context provided
@@ -1254,16 +1309,17 @@ class AppSettings:
             if isinstance(override, dict) and "source" in override
         }
 
-    def get_config_overrides(self) -> dict[str, dict[str, Any]]:
+    def get_config_overrides(
+        self, *, trusted_only: bool = False
+    ) -> dict[str, dict[str, Any]]:
         """Return config overrides only (module_id -> config_dict).
 
-        Always reads from the full merge (all scopes).  Config values are
-        select-by-name, not code-introducing, so folder-local overrides are
-        permitted here.  Do NOT add trusted_only to this method.
+        Args:
+            trusted_only: When True ("Select, never define"), read only from
+                trusted scopes (global + session) so folder scopes cannot
+                redefine module configuration at runtime.
         """
-        overrides = (
-            self.get_module_overrides()
-        )  # Always full-merge — not code-introducing
+        overrides = self.get_module_overrides(trusted_only=trusted_only)
         return {
             module_id: override.get("config", {})
             for module_id, override in overrides.items()

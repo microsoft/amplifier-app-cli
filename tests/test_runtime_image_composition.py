@@ -336,6 +336,7 @@ async def test_partial_shared_pins_inherit_default_grant_without_mutating_settin
     settings = _settings(tmp_path, body)
     # Also detect in-memory aliasing, not only rewritten settings files.
     monkeypatch.setattr(settings, "get_merged_settings", lambda: body)
+    monkeypatch.setattr(settings, "get_trusted_settings", lambda: body)
     before = deepcopy(body)
     before_bytes = settings.paths.global_settings.read_bytes()
     image_before = deepcopy(composition.declarations[IMAGE_BEHAVIOR].tools)

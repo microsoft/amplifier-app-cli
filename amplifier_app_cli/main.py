@@ -3141,17 +3141,15 @@ def get_module_search_paths() -> list[Path]:
     """
     Determine module search paths for ModuleLoader.
 
+    SECURITY: Only user-home modules (`~/.amplifier/modules`) are searched;
+    working-directory `.amplifier/modules` is never auto-loaded by the main CLI
+    (amplifier-support#267).
+
     Returns:
         List of paths to search for modules
     """
     paths = []
 
-    # Check project-local modules first
-    project_modules = Path(".amplifier/modules")
-    if project_modules.exists():
-        paths.append(project_modules)
-
-    # Then user modules
     user_modules = get_amplifier_home() / "modules"
     if user_modules.exists():
         paths.append(user_modules)

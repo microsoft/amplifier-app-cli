@@ -317,7 +317,15 @@ async def test_resume_sub_session_uses_trusted_only_for_credential_refresh() -> 
 
     with (
         patch("amplifier_app_cli.session_store.SessionStore") as MockStore,
-        patch.object(AppSettings, "get_provider_overrides", return_value=[]) as mock_overrides,
+        patch.object(
+            AppSettings, "get_provider_overrides", return_value=[]
+        ) as mock_provider_overrides,
+        patch.object(
+            AppSettings, "get_config_overrides", return_value={}
+        ) as mock_config_overrides,
+        patch.object(
+            AppSettings, "get_notification_hook_overrides", return_value=[]
+        ) as mock_notification_overrides,
         # Stop execution after the credential-refresh section so we don't need
         # to stub the full session-creation pipeline.
         patch("amplifier_app_cli.ui.CLIApprovalSystem"),
@@ -334,14 +342,14 @@ async def test_resume_sub_session_uses_trusted_only_for_credential_refresh() -> 
         with pytest.raises(RuntimeError, match="test-stop"):
             await resume_sub_session("test-session-id", "test instruction")
 
-    # The call site at session_spawner.py:897 must have used trusted_only=True.
-    assert mock_overrides.call_args_list, (
-        "get_provider_overrides was never called — session_spawner.py:897 may be missing"
-    )
-    assert any(
-        call.kwargs.get("trusted_only") is True
-        for call in mock_overrides.call_args_list
-    ), (
-        "resume_sub_session must call get_provider_overrides(trusted_only=True); "
-        "trusted_only=True at session_spawner.py:897 was likely changed or removed"
-    )
+    # Every live settings read during resume credential refresh must pass trusted_only=True.
+    for name, mock_method in (
+        ("get_provider_overrides", mock_provider_overrides),
+        ("get_config_overrides", mock_config_overrides),
+        ("get_notification_hook_overrides", mock_notification_overrides),
+    ):
+        assert mock_method.call_args_list, f"{name} was never called on resume"
+        assert all(
+            call.kwargs.get("trusted_only") is True
+            for call in mock_method.call_args_list
+        ), f"resume_sub_session must call {name}(trusted_only=True)"

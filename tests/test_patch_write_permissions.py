@@ -534,7 +534,9 @@ async def test_empty_bundle_tools_resolve_explicit_patch_declaration_through_hel
 
     apply_overrides.assert_called_once_with([], overrides)
     provider_info.assert_not_called()
-    settings.get_tool_overrides.assert_called_once_with(session_id=None, project_slug=None)
+    settings.get_tool_overrides.assert_called_once_with(
+        session_id=None, project_slug=None, trusted_only=True
+    )
     assert returned_prepared is prepared
     resolved_patch = _entry(config["tools"], "tool-apply-patch")
     assert resolved_patch == {

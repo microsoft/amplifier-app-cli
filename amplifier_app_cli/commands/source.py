@@ -562,25 +562,28 @@ def source_show(module_id: str):
 
     workspace = Path(".amplifier/modules") / module_id
     workspace_display = (
-        "[green]✓ found[/green]" if workspace.exists() else "[dim]not found[/dim]"
+        "[yellow]ignored at runtime (use global settings or DTU)[/yellow]"
+        if workspace.exists()
+        else "[dim]disabled (trusted scopes only)[/dim]"
     )
     console.print(f"  2. Workspace (.amplifier/modules/): {workspace_display}")
 
     app_settings = AppSettings()
+    trusted_sources = app_settings.get_module_sources(trusted_only=True)
     merged_sources = app_settings.get_module_sources()
-    project_source = merged_sources.get(module_id)
-    project_display = (
-        f"[green]✓ {project_source}[/green]"
-        if project_source
-        else "[dim]not found[/dim]"
-    )
-    console.print(f"  3. Project (.amplifier/settings.yaml): {project_display}")
+    if module_id in trusted_sources:
+        settings_display = f"[green]✓ {trusted_sources[module_id]}[/green]"
+    elif module_id in merged_sources:
+        settings_display = (
+            "[yellow]ignored from folder .amplifier/settings.yaml "
+            "(move to ~/.amplifier/settings.yaml)[/yellow]"
+        )
+    else:
+        settings_display = "[dim]not found[/dim]"
+    console.print(f"  3. User settings (~/.amplifier/settings.yaml): {settings_display}")
 
-    console.print(
-        "  4. User (~/.amplifier/settings.yaml): [dim](merged with project)[/dim]"
-    )
-    console.print("  5. Profile: [dim](depends on active bundle)[/dim]")
-    console.print("  6. Package: [dim](installed packages)[/dim]")
+    console.print("  4. Bundle: [dim](depends on active bundle)[/dim]")
+    console.print("  5. Package: [dim](installed packages)[/dim]")
 
     try:
         source_obj, layer = resolver.resolve_with_layer(module_id)

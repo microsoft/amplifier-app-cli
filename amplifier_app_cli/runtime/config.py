@@ -35,20 +35,41 @@ _REDACTION_SENTINEL = "[REDACTED]"
 def _warn_dropped_code_config(
     app_settings: AppSettings,
     *,
-    trusted_app_bundles: list[str],
-    trusted_module_sources: dict[str, str],
-    trusted_bundle_sources: dict[str, str],
-    trusted_source_overrides: dict[str, str],
-    trusted_added_bundles: dict[str, str],
-    trusted_provider_sources: dict[str, str],
+    trusted_app_bundles: list[str] | None = None,
+    trusted_module_sources: dict[str, str] | None = None,
+    trusted_bundle_sources: dict[str, str] | None = None,
+    trusted_source_overrides: dict[str, str] | None = None,
+    trusted_added_bundles: dict[str, str] | None = None,
+    trusted_provider_sources: dict[str, str] | None = None,
 ) -> None:
-    """Emit a single stderr notice when project/local scopes contain code-introducing config.
+    """Emit a single stderr notice when project/local scopes define ignored settings.
 
-    Compares full-merge values against trusted-only values to detect settings that were
-    silenced.  Emits at most one line so the user knows their folder config was ignored
-    without listing attacker-controlled URIs or values.
+    Under "Select, never define" (amplifier-support#267), folder scopes
+    (project + local) may only select by name (`bundle.active` and
+    `routing.matrix`).  Any code-introducing or value-defining settings in the
+    folder's `.amplifier/` files are ignored at runtime, and reported on a
+    single consolidated stderr line without echoing untrusted values or URIs.
     """
     dropped: list[str] = []
+
+    if trusted_app_bundles is None:
+        trusted_app_bundles = app_settings.get_app_bundles(trusted_only=True)
+    if trusted_module_sources is None:
+        trusted_module_sources = app_settings.get_module_sources(trusted_only=True)
+    if trusted_bundle_sources is None:
+        trusted_bundle_sources = app_settings.get_bundle_sources(trusted_only=True)
+    if trusted_source_overrides is None:
+        trusted_source_overrides = app_settings.get_source_overrides(trusted_only=True)
+    if trusted_added_bundles is None:
+        trusted_added_bundles = app_settings.get_added_bundles(trusted_only=True)
+
+    trusted_provider_overrides = app_settings.get_provider_overrides(trusted_only=True)
+    if trusted_provider_sources is None:
+        trusted_provider_sources = {
+            p.get("id") or p["module"]: p["source"]
+            for p in trusted_provider_overrides
+            if isinstance(p, dict) and "module" in p and "source" in p
+        }
 
     # Full-merge counterparts (includes project + local scopes)
     full_app_bundles = app_settings.get_app_bundles()
@@ -56,10 +77,15 @@ def _warn_dropped_code_config(
     full_bundle_sources = app_settings.get_bundle_sources()
     full_source_overrides = app_settings.get_source_overrides()
     full_added_bundles = app_settings.get_added_bundles()
-
     full_provider_overrides = app_settings.get_provider_overrides()
+
+    # Key by module if caller supplied module-keyed trusted_provider_sources, else id-or-module
+    use_id_key = any(
+        isinstance(p, dict) and "id" in p and p.get("id") in trusted_provider_sources
+        for p in trusted_provider_overrides
+    )
     full_provider_sources = {
-        p["module"]: p["source"]
+        (p.get("id") if use_id_key else None) or p["module"]: p["source"]
         for p in full_provider_overrides
         if isinstance(p, dict) and "module" in p and "source" in p
     }
@@ -77,21 +103,71 @@ def _warn_dropped_code_config(
     if full_provider_sources != trusted_provider_sources:
         dropped.append("provider sources")
 
+    # Value-defining folder settings dropped under "Select, never define"
+    def _strip_source(entries: Any) -> Any:
+        if not isinstance(entries, list):
+            return entries
+        return [
+            {k: v for k, v in item.items() if k != "source"}
+            if isinstance(item, dict)
+            else item
+            for item in entries
+        ]
+
+    if _strip_source(full_provider_overrides) != _strip_source(
+        trusted_provider_overrides
+    ):
+        dropped.append("provider config")
+
+    full_merged = app_settings.get_merged_settings()
+    trusted_merged = app_settings.get_trusted_settings()
+    if isinstance(full_merged, dict) and isinstance(trusted_merged, dict):
+        if app_settings.get_config_overrides() != app_settings.get_config_overrides(
+            trusted_only=True
+        ):
+            dropped.append("config overrides")
+
+        full_modules = full_merged.get("modules") or {}
+        trusted_modules = trusted_merged.get("modules") or {}
+        if isinstance(full_modules, dict) and isinstance(trusted_modules, dict):
+            if (full_modules.get("tools") or []) != (
+                trusted_modules.get("tools") or []
+            ):
+                dropped.append("tool overrides")
+            other_full = {k: v for k, v in full_modules.items() if k != "tools"}
+            other_trusted = {k: v for k, v in trusted_modules.items() if k != "tools"}
+            if other_full != other_trusted:
+                dropped.append("module registrations")
+
+        full_cfg = full_merged.get("config") or {}
+        trusted_cfg = trusted_merged.get("config") or {}
+        if isinstance(full_cfg, dict) and isinstance(trusted_cfg, dict):
+            if (full_cfg.get("notifications") or {}) != (
+                trusted_cfg.get("notifications") or {}
+            ):
+                dropped.append("notifications")
+
+        if app_settings.get_routing_config() != app_settings.get_routing_config(
+            trusted_only=True
+        ):
+            dropped.append("routing overrides")
+
     # Active bundle selector: get_active_bundle() drops a code-introducing
     # bundle.active that originates only in the project/local (cwd) scope -- both a
     # raw URI (git+/file:///http(s):///zip+) and a bare name that resolves into the
     # cwd's .amplifier/bundles/ . If the gated value differs from the raw merged
     # value, a folder-origin selector was silenced.
-    raw_active = (app_settings.get_merged_settings().get("bundle") or {}).get("active")
+    raw_bundle = full_merged.get("bundle") if isinstance(full_merged, dict) else None
+    raw_active = raw_bundle.get("active") if isinstance(raw_bundle, dict) else None
     if isinstance(raw_active, str) and raw_active != app_settings.get_active_bundle():
         dropped.append("active bundle")
 
     if dropped:
         labels = ", ".join(dropped)
         print(
-            f"Ignored code-introducing configuration from this folder's .amplifier/ settings "
-            f"for safety: {labels}. "
-            f"Move it to your global (~/.amplifier/settings.yaml) settings to apply it.",
+            f"Ignored folder .amplifier/ settings at runtime (folders may select by name, "
+            f"not define config or sources): {labels}. "
+            f"Move them to your global (~/.amplifier/settings.yaml) settings or use a DTU.",
             file=sys.stderr,
         )
 
@@ -203,8 +279,12 @@ async def resolve_bundle_config(
         # object is the single source of truth for "is this enabled?" — the
         # hook-override emitter in AppSettings.get_notification_hook_overrides()
         # reads the same flags so the two paths cannot disagree.
+        # SECURITY: trusted_only=True — folder scopes may not enable or redirect
+        # notification hooks ("Select, never define").
         compose_behaviors.extend(
-            _build_notification_behaviors(app_settings.get_notification_flags())
+            _build_notification_behaviors(
+                app_settings.get_notification_flags(trusted_only=True)
+            )
         )
 
         # Add app bundles (user-configured bundles that are always composed)
@@ -279,8 +359,11 @@ async def resolve_bundle_config(
         if status:
             status.stop()
 
+    # SECURITY: trusted_only=True — under "Select, never define", folder scopes
+    # cannot inject tool module sources (#267) or widen filesystem permissions
+    # (#270); trusted global/session `modules.tools` declarations still work.
     tool_overrides = app_settings.get_tool_overrides(
-        session_id=session_id, project_slug=project_slug
+        session_id=session_id, project_slug=project_slug, trusted_only=True
     )
     image_settings = None
     image_policy_sources = [copy.deepcopy(bundle_config.get("tools", []))]
@@ -327,7 +410,9 @@ async def resolve_bundle_config(
     # (e.g. a query tool declared only in an agent's tools: section) never
     # receives its override and silently falls back to module defaults / env
     # vars.
-    config_overrides = app_settings.get_config_overrides()
+    # SECURITY: trusted_only=True — under "Select, never define", overrides.<id>.config
+    # is honored from trusted scopes (global + session) only.
+    config_overrides = app_settings.get_config_overrides(trusted_only=True)
     image_policy_sources.append(
         [
             {"module": module, "config": config}
@@ -374,12 +459,12 @@ async def resolve_bundle_config(
                     entry, config_overrides
                 )
 
-    # Apply provider overrides (full merge — runtime config is policy, not source resolution).
-    # `source` is a prepare/install-time directive: it was already honored above via
-    # get_provider_overrides(trusted_only=True) when building provider_sources for
-    # Bundle.prepare().  Strip it here so a folder-origin provider entry cannot inject
-    # an arbitrary module source into the running session's provider config.
-    provider_overrides = app_settings.get_provider_overrides()
+    # Apply provider overrides (trusted scopes only — "Select, never define":
+    # folder scopes cannot define provider instances, models, or base_url endpoints).
+    # `source` is a prepare/install-time directive already honored above via
+    # provider_sources for Bundle.prepare(); strip it here so it never rides
+    # into the running session's provider config.
+    provider_overrides = app_settings.get_provider_overrides(trusted_only=True)
     provider_overrides = [
         {k: v for k, v in p.items() if k != "source"} if isinstance(p, dict) else p
         for p in provider_overrides
@@ -415,12 +500,14 @@ async def resolve_bundle_config(
         # (e.g., cwd in write paths, default skills dirs)
         bundle_config["tools"] = _ensure_cli_tool_policies(bundle_config["tools"])
 
-    # Apply hook overrides from notification settings
+    # Apply hook overrides from notification settings (trusted scopes only).
     # This maps config.notifications.ntfy.* to hooks-notify-push config etc.
-    hook_overrides = app_settings.get_notification_hook_overrides()
+    hook_overrides = app_settings.get_notification_hook_overrides(trusted_only=True)
 
-    # Routing matrix config injection
-    routing_config = app_settings.get_routing_config()
+    # Routing matrix config injection ("Select, never define": trusted_only=True
+    # allows folder scopes to select `routing.matrix` by bare name, while
+    # ignoring folder-defined `routing.overrides`).
+    routing_config = app_settings.get_routing_config(trusted_only=True)
     if routing_config:
         routing_hook_override: dict[str, Any] = {
             "module": "hooks-routing",
@@ -590,25 +677,26 @@ def _image_settings_policy(
             / "settings.yaml"
         )
         effective = AppSettings(paths=paths)
-    settings = effective.get_merged_settings()
-    # Scope precedence still chooses ordinary pins. Restrictions also retain
-    # their original declarations: a later allow must not erase an earlier
-    # denial or turn an intersecting path limit into a union.
-    layers = [
+    settings = effective.get_trusted_settings()
+    # Trusted scopes supply ordinary pins and path bounds. Folder scopes
+    # (project + local) may never define image pins or allowed_*_paths under
+    # "Select, never define", so only explicit denials (`image_generation.mode:
+    # off`, `allow_paid: false`, `denied_*_paths`) are retained from them.
+    trusted_layers = [
         settings,
         *(
             read_yaml(path)
-            for path in (
-                paths.global_settings,
-                paths.project_settings,
-                paths.local_settings,
-                paths.session_settings,
-            )
+            for path in (paths.global_settings, paths.session_settings)
             if path is not None
         ),
     ]
+    untrusted_layers = [
+        read_yaml(path)
+        for path in (paths.project_settings, paths.local_settings)
+        if path is not None
+    ]
     declarations: list[list[Any]] = []
-    for layer in layers:
+    for layer in trusted_layers:
         declarations.extend(
             layer.get(section, {}).get("tools", [])
             for section in ("config", "modules")
@@ -626,6 +714,29 @@ def _image_settings_policy(
             declarations.append(
                 [{"module": "tool-image", "config": {"allow_paid": False}}]
             )
+    for layer in untrusted_layers:
+        legacy = layer.get("image_generation")
+        if isinstance(legacy, dict) and legacy.get("mode") == "off":
+            declarations.append(
+                [{"module": "tool-image", "config": {"allow_paid": False}}]
+            )
+        for section in ("config", "modules"):
+            for row in layer.get(section, {}).get("tools", []):
+                if (
+                    isinstance(row, dict)
+                    and row.get("module") in {"tool-image", "tool-filesystem"}
+                    and isinstance(row.get("config"), dict)
+                ):
+                    deny_only = {
+                        k: v
+                        for k, v in row["config"].items()
+                        if k in {"denied_read_paths", "denied_write_paths"}
+                        or (k == "allow_paid" and v is False)
+                    }
+                    if deny_only:
+                        declarations.append(
+                            [{"module": row["module"], "config": deny_only}]
+                        )
     return settings, declarations
 
 
