@@ -245,12 +245,8 @@ def module_show(module_name: str, compact: bool, detailed: bool, fmt: str):
 @module.command("add")
 @click.argument("module_id")
 @click.option("--source", "-s", help="Source URI (git+https://... or file path)")
-@click.option(
-    "--local", "scope_flag", flag_value="local", help="Add locally (just you)"
-)
-@click.option(
-    "--project", "scope_flag", flag_value="project", help="Add for project (team)"
-)
+@click.option("--local", "scope_flag", flag_value="local", hidden=True)
+@click.option("--project", "scope_flag", flag_value="project", hidden=True)
 @click.option(
     "--global", "scope_flag", flag_value="global", help="Add globally (all projects)"
 )

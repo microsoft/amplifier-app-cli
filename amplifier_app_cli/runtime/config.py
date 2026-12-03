@@ -17,7 +17,12 @@ from rich.console import Console
 from ..image_policy import image_tool_restrictions
 from ..lib.bundle_loader.discovery import DEFAULT_BUNDLE, WELL_KNOWN_BUNDLES
 from ..lib.env_vars import ENV_PATTERN, expand_env_vars
-from ..lib.settings import AppSettings, NotificationFlags, get_custom_routing_dir
+from ..lib.settings import (
+    AppSettings,
+    NotificationFlags,
+    get_custom_routing_dir,
+    is_pure_provider_priority_selection,
+)
 from ..lib.merge_utils import merge_module_items
 from ..lib.merge_utils import merge_tool_configs
 from ..lib.merge_utils import _normalize_module_entry
@@ -36,19 +41,7 @@ def _is_pure_provider_priority_selection(
     row: Any, trusted_identities: set[str]
 ) -> bool:
     """True when ``row`` is a valid folder priority-selection stub for a trusted provider."""
-    if not isinstance(row, dict):
-        return False
-    if not set(row.keys()).issubset({"module", "id", "config"}):
-        return False
-    identity = row.get("id") or row.get("module")
-    if not isinstance(identity, str) or identity not in trusted_identities:
-        return False
-    cfg = row.get("config")
-    if cfg is None:
-        return True
-    if not isinstance(cfg, dict) or set(cfg.keys()) != {"priority"}:
-        return False
-    return isinstance(cfg["priority"], int) and not isinstance(cfg["priority"], bool)
+    return is_pure_provider_priority_selection(row, trusted_identities)
 
 
 def _is_pure_folder_filesystem_deny(row: Any) -> bool:

@@ -135,10 +135,8 @@ def status():
 @click.option(
     "--preview-length", type=int, help="Max characters for preview (default: 100)"
 )
-@click.option("--local", "scope_flag", flag_value="local", help="Apply to local scope")
-@click.option(
-    "--project", "scope_flag", flag_value="project", help="Apply to project scope"
-)
+@click.option("--local", "scope_flag", flag_value="local", hidden=True)
+@click.option("--project", "scope_flag", flag_value="project", hidden=True)
 @click.option(
     "--global",
     "scope_flag",
@@ -162,7 +160,6 @@ def desktop_cmd(
         amplifier notify desktop --enable
         amplifier notify desktop --disable
         amplifier notify desktop --enable --show-preview --global
-        amplifier notify desktop --no-show-device --local
     """
     # Check if any option was provided
     if all(
@@ -240,10 +237,8 @@ def desktop_cmd(
     "--enable/--disable", default=None, help="Enable or disable ntfy push notifications"
 )
 @click.option("--server", type=str, help="ntfy server URL (default: https://ntfy.sh)")
-@click.option("--local", "scope_flag", flag_value="local", help="Apply to local scope")
-@click.option(
-    "--project", "scope_flag", flag_value="project", help="Apply to project scope"
-)
+@click.option("--local", "scope_flag", flag_value="local", hidden=True)
+@click.option("--project", "scope_flag", flag_value="project", hidden=True)
 @click.option(
     "--global",
     "scope_flag",

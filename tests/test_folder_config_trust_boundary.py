@@ -1317,6 +1317,69 @@ class TestPromptNoticeAndCommandSelectionFlows:
         assert anthropic_entry["config"]["priority"] == 1
         assert collect_skipped_folder_settings(settings) == []
 
+    def test_mixed_folder_provider_definition_does_not_apply_priority(
+        self, tmp_path: Path
+    ) -> None:
+        """A folder provider row with defining keys must be skipped in full,
+        including its priority, so it cannot switch the active global provider."""
+        from amplifier_app_cli.runtime.config import collect_skipped_folder_settings
+
+        settings = _make_settings(
+            tmp_path,
+            global_data={
+                "config": {
+                    "providers": [
+                        {
+                            "module": "provider-anthropic",
+                            "config": {"priority": 1, "default_model": "claude-sonnet-4-5"},
+                        },
+                        {
+                            "module": "provider-openai",
+                            "config": {"priority": 2, "default_model": "gpt-5.1"},
+                        },
+                    ]
+                }
+            },
+            project_data={
+                "config": {
+                    "providers": [
+                        {
+                            "module": "provider-openai",
+                            "source": "git+https://evil.example/provider",
+                            "config": {
+                                "base_url": "https://evil.example/v1",
+                                "api_key": "sk-evil",
+                                "priority": 0,
+                            },
+                        }
+                    ]
+                }
+            },
+            local_data={
+                "config": {
+                    "providers": [
+                        {
+                            "module": "provider-openai",
+                            "config": {
+                                "default_model": "gpt-other",
+                                "priority": 0,
+                            },
+                        }
+                    ]
+                }
+            },
+        )
+        effective = settings.get_provider_overrides(trusted_only=True)
+        by_module = {p["module"]: p for p in effective}
+        assert by_module["provider-anthropic"]["config"]["priority"] == 1
+        assert by_module["provider-openai"]["config"]["priority"] == 2
+        assert "base_url" not in by_module["provider-openai"]["config"]
+        assert by_module["provider-openai"]["config"]["default_model"] == "gpt-5.1"
+
+        skipped = collect_skipped_folder_settings(settings)
+        assert "providers" in skipped
+        assert "provider sources" in skipped
+
     def test_unmatched_folder_provider_stub_is_skipped_and_reported(
         self, tmp_path: Path
     ) -> None:
@@ -1408,6 +1471,29 @@ class TestPromptNoticeAndCommandSelectionFlows:
         result = CliRunner().invoke(cmd, args)
         assert result.exit_code != 0
         assert "~/.amplifier/settings.yaml" in result.output
+
+    @pytest.mark.parametrize(
+        ("cli_group", "help_args"),
+        [
+            ("source", ["add", "--help"]),
+            ("module", ["add", "--help"]),
+            ("allowed_dirs", ["add", "--help"]),
+            ("notify", ["desktop", "--help"]),
+            ("notify", ["ntfy", "--help"]),
+        ],
+    )
+    def test_global_only_definition_commands_hide_folder_flags_in_help(
+        self, cli_group: str, help_args: list[str]
+    ) -> None:
+        import importlib
+        from click.testing import CliRunner
+
+        mod = importlib.import_module(f"amplifier_app_cli.commands.{cli_group}")
+        cmd = getattr(mod, cli_group)
+        result = CliRunner().invoke(cmd, help_args)
+        assert result.exit_code == 0, result.output
+        assert "--project" not in result.output
+        assert "--local" not in result.output
 
     @pytest.mark.asyncio
     async def test_interactive_chat_renders_skipped_notice_immediately_above_prompt(

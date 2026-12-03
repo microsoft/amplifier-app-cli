@@ -145,6 +145,33 @@ class SettingsPaths:
         return base
 
 
+def is_pure_provider_priority_selection(
+    row: Any, trusted_identities: set[str] | None = None
+) -> bool:
+    """True when ``row`` is a pure folder priority-selection stub.
+
+    Allowed shape: ``{module, id?, config?: {priority: <int>}}``. Any defining
+    field (such as ``source``, ``base_url``, ``api_key``, or ``default_model``)
+    disqualifies the entire entry so rejected folder provider definitions cannot
+    partially reorder global providers.
+    """
+    if not isinstance(row, dict):
+        return False
+    if not set(row.keys()).issubset({"module", "id", "config"}):
+        return False
+    identity = row.get("id") or row.get("module")
+    if not isinstance(identity, str) or not identity:
+        return False
+    if trusted_identities is not None and identity not in trusted_identities:
+        return False
+    cfg = row.get("config")
+    if cfg is None:
+        return True
+    if not isinstance(cfg, dict) or set(cfg.keys()) != {"priority"}:
+        return False
+    return isinstance(cfg["priority"], int) and not isinstance(cfg["priority"], bool)
+
+
 class AppSettings:
     """Simple settings manager with scope-aware merging.
 
@@ -520,18 +547,23 @@ class AppSettings:
             copy.deepcopy(p) for p in base_providers if isinstance(p, dict)
         ]
 
-        # Apply priority-only selections from folder scopes (project -> local)
+        # Apply priority-only selections from folder scopes (project -> local).
+        # Entries containing any defining key (source, base_url, api_key, etc.)
+        # are skipped in full so runtime matches the skipped-settings notice.
+        trusted_identities = {
+            str(p.get("id") or p.get("module"))
+            for p in providers
+            if p.get("id") or p.get("module")
+        }
         for scope_name in ("project", "local"):
             scope_data = self._read_scope(scope_name)
             scope_providers = (scope_data.get("config") or {}).get("providers", [])
             if not isinstance(scope_providers, list):
                 continue
             for row in scope_providers:
-                if not isinstance(row, dict):
+                if not is_pure_provider_priority_selection(row, trusted_identities):
                     continue
                 identity = row.get("id") or row.get("module")
-                if not identity:
-                    continue
                 idx = next(
                     (
                         i
@@ -543,12 +575,7 @@ class AppSettings:
                 if idx is None:
                     continue
                 cfg = row.get("config")
-                if (
-                    isinstance(cfg, dict)
-                    and "priority" in cfg
-                    and isinstance(cfg["priority"], int)
-                    and not isinstance(cfg["priority"], bool)
-                ):
+                if isinstance(cfg, dict) and "priority" in cfg:
                     merged_cfg = dict(providers[idx].get("config") or {})
                     merged_cfg["priority"] = cfg["priority"]
                     providers[idx] = {**providers[idx], "config": merged_cfg}

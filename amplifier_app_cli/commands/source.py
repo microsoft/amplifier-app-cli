@@ -154,18 +154,8 @@ def source(ctx: click.Context):
 @source.command("add")
 @click.argument("identifier")
 @click.argument("source_uri")
-@click.option(
-    "--local",
-    "scope_flag",
-    flag_value="local",
-    help="Store in local settings (.amplifier/settings.local.yaml)",
-)
-@click.option(
-    "--project",
-    "scope_flag",
-    flag_value="project",
-    help="Store in project settings (.amplifier/settings.yaml)",
-)
+@click.option("--local", "scope_flag", flag_value="local", hidden=True)
+@click.option("--project", "scope_flag", flag_value="project", hidden=True)
 @click.option(
     "--global",
     "scope_flag",

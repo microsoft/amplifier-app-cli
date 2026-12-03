@@ -86,10 +86,8 @@ def list_dirs(scope_filter: str | None):
 
 @allowed_dirs.command("add")
 @click.argument("path")
-@click.option("--local", "scope_flag", flag_value="local", help="Add to local scope")
-@click.option(
-    "--project", "scope_flag", flag_value="project", help="Add to project scope"
-)
+@click.option("--local", "scope_flag", flag_value="local", hidden=True)
+@click.option("--project", "scope_flag", flag_value="project", hidden=True)
 @click.option(
     "--global", "scope_flag", flag_value="global", help="Add to global scope (default)"
 )
@@ -100,7 +98,6 @@ def add_dir(path: str, scope_flag: str | None):
 
     Examples:
         amplifier allowed-dirs add /tmp/test
-        amplifier allowed-dirs add ./output --project
         amplifier allowed-dirs add ~/scratch --global
     """
     if scope_flag in ("local", "project"):
