@@ -275,17 +275,30 @@ class ProviderManager:
         providers = self._settings.get_provider_overrides(trusted_only=trusted_only)
 
         if providers:
+            scope_rank = {
+                "session": 0,
+                "local": 1,
+                "project": 2,
+                "global": 3,
+                "bundle": 4,
+            }
             provider = min(
                 providers,
                 key=lambda p: (
                     p.get("config", {}).get("priority", 100)
                     if isinstance(p.get("config"), dict)
-                    else 100
+                    else 100,
+                    scope_rank.get(
+                        self._determine_provider_source(p, trusted_only=trusted_only),
+                        4,
+                    ),
                 ),
             )
 
             # Determine source (which scope provided it)
-            source = self._determine_provider_source(provider)
+            source = self._determine_provider_source(
+                provider, trusted_only=trusted_only
+            )
 
             return ProviderInfo(
                 module_id=provider["module"],
@@ -599,26 +612,58 @@ class ProviderManager:
 
         return ResetResult(scope=scope, removed=False)
 
-    def _determine_provider_source(self, provider: dict) -> str:
+    def _determine_provider_source(
+        self, provider: dict, *, trusted_only: bool = False
+    ) -> str:
         """Determine which scope provided or selected this provider."""
+        from .lib.settings import is_pure_provider_priority_selection
+
         target_key = provider.get("id") or provider["module"]
 
-        # Check local first (highest priority)
-        local_providers = self._settings.get_scope_provider_overrides("local")
-        if any(
-            (p.get("id") or p.get("module")) == target_key for p in local_providers
-        ):
+        # Check session first (highest priority)
+        if getattr(self._settings.paths, "session_settings", None) is not None:
+            session_providers = self._settings.get_scope_provider_overrides("session")
+            if any(
+                (p.get("id") or p.get("module")) == target_key
+                for p in session_providers
+            ):
+                return "session"
+
+        user_providers = self._settings.get_scope_provider_overrides("global")
+        trusted_identities = {
+            str(p.get("id") or p.get("module"))
+            for p in user_providers
+            if isinstance(p, dict) and (p.get("id") or p.get("module"))
+        }
+
+        def _scope_has_match(scope_name: ScopeType) -> tuple[bool, bool]:
+            """Return (any_valid_in_scope, target_matched_in_scope)."""
+            rows = self._settings.get_scope_provider_overrides(scope_name)
+            if not trusted_only:
+                matched = any(
+                    (p.get("id") or p.get("module")) == target_key for p in rows
+                )
+                return (bool(rows), matched)
+            valid_rows = [
+                p for p in rows if is_pure_provider_priority_selection(p, trusted_identities)
+            ]
+            matched = any(
+                (p.get("id") or p.get("module")) == target_key for p in valid_rows
+            )
+            return (bool(valid_rows), matched)
+
+        # Check local first (highest folder priority)
+        local_has_any, local_matched = _scope_has_match("local")
+        if local_matched:
             return "local"
 
-        # Check project
-        project_providers = self._settings.get_scope_provider_overrides("project")
-        if any(
-            (p.get("id") or p.get("module")) == target_key for p in project_providers
-        ):
-            return "project"
+        # Check project (unless local superseded the folder priority layer in trusted mode)
+        if not (trusted_only and local_has_any):
+            _, project_matched = _scope_has_match("project")
+            if project_matched:
+                return "project"
 
         # Check user
-        user_providers = self._settings.get_scope_provider_overrides("global")
         if any((p.get("id") or p.get("module")) == target_key for p in user_providers):
             return "global"
 

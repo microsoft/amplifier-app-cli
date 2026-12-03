@@ -181,6 +181,7 @@ async def load_and_prepare_bundle(
     progress_callback: Callable[[str, str], None] | None = None,
     bundle_source_overrides: dict[str, str] | None = None,
     compose_defaults: list[str] | None = None,
+    resolved_uri: str | None = None,
 ) -> PreparedBundle:
     """Load bundle by name or URI and prepare it for execution.
 
@@ -252,10 +253,12 @@ async def load_and_prepare_bundle(
             source_overrides={"tool-task": "/local/path/to/module"},
         )
     """
-    # Check if input looks like a URI rather than a bundle name
-    # URI prefixes that indicate direct loading without discovery
+    # Check if caller already resolved and approved a concrete URI (prevents
+    # double-resolution divergence between trust checks and preparation).
     uri_prefixes = ("git+", "file://", "http://", "https://", "zip+")
-    if bundle_name.startswith(uri_prefixes):
+    if resolved_uri is not None:
+        uri = resolved_uri
+    elif bundle_name.startswith(uri_prefixes):
         logger.info(f"Input is URI, loading directly: {bundle_name}")
         uri = bundle_name
     else:

@@ -709,11 +709,19 @@ def bundle_use(name: str, scope_flag: str | None):
         console.print(f"[red]Error:[/red] {escape_markup(e.message)}")
         sys.exit(1)
 
-    # Register in global first when selecting an unregistered bundle for a folder
-    # ("Define in global, select in project/local") so runtime trusts the selection.
-    if scope in ("local", "project"):
-        from ..lib.bundle_loader.discovery import WELL_KNOWN_BUNDLES
+    # Register in global first when selecting an unregistered bundle for a
+    # folder — or when pinning a working-folder bundle globally — so runtime
+    # trusts the approved URI ("Define in global, select in project/local").
+    from ..lib.bundle_loader.discovery import (
+        WELL_KNOWN_BUNDLES,
+        is_uri_in_untrusted_project_bundles,
+    )
 
+    should_register_global = (
+        scope in ("local", "project")
+        or is_uri_in_untrusted_project_bundles(uri, app_settings=app_settings)
+    )
+    if should_register_global:
         if name not in WELL_KNOWN_BUNDLES and name not in app_settings.get_added_bundles(
             trusted_only=True
         ):

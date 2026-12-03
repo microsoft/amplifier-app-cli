@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import importlib
 import logging
+import os
 from pathlib import Path
 
 from amplifier_foundation import BundleRegistry
@@ -134,8 +135,11 @@ def resolve_bundle_in_path(base_path: Path, name: str) -> str | None:
         the bundle file (single-file bundles). None if the name does not resolve
         within ``base_path``.
     """
-    # Handle nested names (e.g., "foundation/providers/anthropic")
+    # Handle nested names (e.g., "foundation/providers/anthropic") while
+    # blocking path traversal / absolute paths from escaping base_path.
     name_path = Path(name)
+    if name_path.is_absolute() or ".." in name_path.parts:
+        return None
     target_dir = base_path / name_path
 
     # Directory bundle formats - return directory URI for consistency
@@ -184,6 +188,108 @@ def _normalize_bundle_base_uri(uri: str) -> str:
     return uri.rstrip("/")
 
 
+def _untrusted_project_bundle_dirs(
+    app_settings: object | None = None,
+) -> set[Path]:
+    """Return resolved working-directory `.amplifier/bundles` directories that
+    are distinct from the user's trusted global bundles directory.
+
+    When running directly from the user's home directory, ``Path.cwd()/.amplifier/bundles``
+    IS ``~/.amplifier/bundles`` and must not be treated as untrusted.
+    """
+    trusted_dirs = {(get_amplifier_home() / "bundles").resolve()}
+    paths = getattr(app_settings, "paths", None)
+    global_settings = getattr(paths, "global_settings", None)
+    if isinstance(global_settings, Path):
+        trusted_dirs.add((global_settings.parent / "bundles").resolve())
+
+    untrusted: set[Path] = set()
+    cwd_bundles = (Path.cwd() / ".amplifier" / "bundles").resolve()
+    if cwd_bundles not in trusted_dirs:
+        untrusted.add(cwd_bundles)
+
+    project_settings = getattr(paths, "project_settings", None)
+    if isinstance(project_settings, Path):
+        proj_bundles = (project_settings.parent / "bundles").resolve()
+        if proj_bundles not in trusted_dirs:
+            untrusted.add(proj_bundles)
+
+    return untrusted
+
+
+def exclude_project_bundle_paths(
+    search_paths: list[Path],
+    *,
+    app_settings: object | None = None,
+) -> list[Path]:
+    """Filter out untrusted working-directory `.amplifier/bundles` paths."""
+    untrusted_dirs = _untrusted_project_bundle_dirs(app_settings)
+    if not untrusted_dirs:
+        return list(search_paths)
+    return [p for p in search_paths if p.resolve() not in untrusted_dirs]
+
+
+def _file_uri_to_path_str(uri: str) -> str:
+    """Convert a ``file://`` URI to a local filesystem path string, handling
+    both POSIX paths and Windows ``file:///C:/...`` / ``file://C:\\...`` forms.
+    """
+    raw = uri[7:]
+    if len(raw) >= 3 and raw[0] == "/" and raw[2] == ":":
+        raw = raw[1:]
+    return raw
+
+
+def is_uri_in_untrusted_project_bundles(
+    uri: str,
+    *,
+    app_settings: object | None = None,
+) -> bool:
+    """Return True when ``uri`` is a ``file://`` URI pointing inside an
+    untrusted working-directory `.amplifier/bundles` directory (including via
+    symlinks located inside `.amplifier/bundles`).
+    """
+    if not uri.startswith("file://"):
+        return False
+    untrusted_dirs = _untrusted_project_bundle_dirs(app_settings)
+    if not untrusted_dirs:
+        return False
+
+    raw_str = _file_uri_to_path_str(uri)
+    candidates: list[Path] = []
+    try:
+        candidates.append(Path(raw_str).resolve())
+    except OSError:
+        pass
+    try:
+        # Also check the lexical path (without following leaf symlinks) so a
+        # symlink placed inside `.amplifier/bundles/` pointing elsewhere is
+        # still caught as originating inside the untrusted project directory.
+        lexical = Path(raw_str)
+        if not lexical.is_absolute():
+            lexical = Path.cwd() / lexical
+        candidates.append(Path(os.path.normpath(str(lexical))))
+    except OSError:
+        pass
+
+    # Include lexical untrusted dirs alongside resolved ones (e.g. /var vs /private/var on macOS)
+    all_untrusted = set(untrusted_dirs)
+    raw_cwd = Path(os.path.normpath(str(Path.cwd() / ".amplifier" / "bundles")))
+    if raw_cwd.resolve() in untrusted_dirs:
+        all_untrusted.add(raw_cwd)
+    paths = getattr(app_settings, "paths", None)
+    project_settings = getattr(paths, "project_settings", None)
+    if isinstance(project_settings, Path):
+        raw_proj = Path(os.path.normpath(str(project_settings.parent / "bundles")))
+        if raw_proj.resolve() in untrusted_dirs:
+            all_untrusted.add(raw_proj)
+
+    return any(
+        candidate == untrusted_dir or candidate.is_relative_to(untrusted_dir)
+        for candidate in candidates
+        for untrusted_dir in all_untrusted
+    )
+
+
 class AppBundleDiscovery:
     """CLI-specific bundle discovery with filesystem search paths.
 
@@ -206,15 +312,23 @@ class AppBundleDiscovery:
         self,
         search_paths: list[Path] | None = None,
         registry: BundleRegistry | None = None,
+        app_settings: object | None = None,
     ) -> None:
         """Initialize discovery with search paths.
 
         Args:
             search_paths: Explicit search paths (default: CLI standard paths).
             registry: Optional BundleRegistry (creates default if not provided).
+            app_settings: Optional AppSettings instance for reading trusted
+                ``bundle.added`` registrations (defaults to a fresh AppSettings).
         """
-        self._search_paths = search_paths or self._default_search_paths()
+        self._search_paths = (
+            list(search_paths)
+            if search_paths is not None
+            else self._default_search_paths()
+        )
         self._registry = registry or BundleRegistry()
+        self._app_settings = app_settings
 
         # Register well-known bundles first (defaults)
         self._register_well_known_bundles()
@@ -230,7 +344,9 @@ class AppBundleDiscovery:
         """
         from amplifier_app_cli.lib.settings import AppSettings
 
-        app_settings = AppSettings()
+        app_settings = (
+            self._app_settings if self._app_settings is not None else AppSettings()
+        )
         # SECURITY: trusted_only=True — bundle URI mappings are code-introducing;
         # a cloned repo must not redirect bundle names to attacker-controlled git sources.
         added_bundles = app_settings.get_added_bundles(trusted_only=True)

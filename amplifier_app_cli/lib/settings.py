@@ -26,13 +26,14 @@ ScopeType = Literal["local", "project", "global"]
 
 # Scopes that live OUTSIDE the working directory (`AMPLIFIER_HOME`).
 #
-# Folder-config rule ("Select, never define" — amplifier-support#267):
+# Folder-config rule ("Select, never define"):
 #   - global + session scopes may define values, permissions, credentials,
 #     overrides, and code sources at runtime.
 #   - project + local scopes live inside the possibly-cloned working directory
 #     and at runtime may ONLY select by name from globally-approved items
-#     (`bundle.active` name not resolving into cwd; `routing.matrix` bare name)
-#     — never define config values, filesystem paths, overrides, or code sources.
+#     (`bundle.active` name not resolving into cwd; `routing.matrix` bare name;
+#     `config.providers` priority on existing global providers) — never define
+#     config values, filesystem paths, overrides, or code sources.
 TRUSTED_SCOPES = ("global", "session")
 TRUSTED_CODE_SCOPES = TRUSTED_SCOPES
 
@@ -56,8 +57,11 @@ def _is_safe_matrix_selector(value: Any) -> bool:
     )
 
 
-def _name_resolves_into_cwd(name: str) -> bool:
-    """True if a bare bundle *name* would resolve to a bundle inside the cwd.
+def _name_resolves_into_cwd(
+    name: str, *, app_settings: object | None = None
+) -> bool:
+    """True if a bare bundle *name* would resolve to a bundle inside an
+    untrusted working-directory `.amplifier/bundles/` folder.
 
     Bundle discovery searches ``Path.cwd()/.amplifier/bundles/`` at the highest
     filesystem precedence. A name with no trusted registry entry therefore
@@ -71,10 +75,15 @@ def _name_resolves_into_cwd(name: str) -> bool:
     AND single-file ``name.yaml``/``name.md``). Re-implementing the form list
     here would let the two drift, leaving a form loadable but unguarded.
     """
-    from amplifier_app_cli.lib.bundle_loader.discovery import resolve_bundle_in_path
+    from amplifier_app_cli.lib.bundle_loader.discovery import (
+        _untrusted_project_bundle_dirs,
+        resolve_bundle_in_path,
+    )
 
-    project_bundles = Path.cwd() / ".amplifier" / "bundles"
-    return resolve_bundle_in_path(project_bundles, name) is not None
+    for project_bundles in _untrusted_project_bundle_dirs(app_settings):
+        if resolve_bundle_in_path(project_bundles, name) is not None:
+            return True
+    return False
 
 
 def get_custom_routing_dir() -> Path:
@@ -243,7 +252,7 @@ class AppSettings:
 
     # ----- Bundle settings -----
 
-    def get_active_bundle(self) -> str | None:
+    def get_active_bundle(self, *, trusted_only: bool = False) -> str | None:
         """Get the currently active bundle selector (bundle.active).
 
         Both forms of selector can introduce code from the untrusted working
@@ -255,28 +264,25 @@ class AppSettings:
           introduction. It is honored only when a trusted scope set it; a URI
           appearing only in project/local scope is dropped.
 
-        - A bundle *name* normally resolves against the bundle registry, which is
-          read trusted-only -- safe. But bundle discovery also searches
-          ``Path.cwd()/.amplifier/bundles/`` at the highest filesystem precedence
-          (discovery.py). A name with no trusted registry entry resolves into the
-          possibly-cloned working directory and loads attacker-authored bundle
-          code: system prompt, which tools (bash/filesystem) are active, context,
-          and module ``source:`` URIs that get pip-installed (RCE). A name is
-          therefore dropped when it would resolve into the cwd, unless a trusted
-          scope selected it.
+        - A bundle *name* normally resolves against trusted discovery (built-in,
+          global ``bundle.added``, or user/packaged bundles). A name that only
+          resolves inside the working directory's ``.amplifier/bundles/`` is
+          dropped unless a trusted scope explicitly registered it.
 
         A dropped selector falls back to the trusted selector (or None). An
         explicit ``--bundle`` flag bypasses this method entirely and remains a
         per-invocation, user-initiated trust decision.
         """
+        trusted = self.get_trusted_settings().get("bundle") or {}
+        trusted_active = trusted.get("active") if isinstance(trusted, dict) else None
+        trusted_name = trusted_active if isinstance(trusted_active, str) else None
+        if trusted_only:
+            return trusted_name
+
         merged = self.get_merged_settings().get("bundle") or {}
         active = merged.get("active") if isinstance(merged, dict) else None
         if not isinstance(active, str):
             return active  # None
-
-        trusted = self.get_trusted_settings().get("bundle") or {}
-        trusted_active = trusted.get("active") if isinstance(trusted, dict) else None
-        trusted_name = trusted_active if isinstance(trusted_active, str) else None
 
         # A trusted scope selecting this exact value always wins.
         if trusted_active == active:
@@ -286,17 +292,34 @@ class AppSettings:
             # Raw URI from project/local scope only -> code from the cwd. Drop it.
             return trusted_name
 
-        # A name registered in built-in or trusted global settings resolves
-        # through BundleRegistry first (discovery.py), never from cwd.
-        from amplifier_app_cli.lib.bundle_loader.discovery import WELL_KNOWN_BUNDLES
+        # Reject absolute paths or path traversal from folder scopes.
+        active_path = Path(active)
+        if active_path.is_absolute() or ".." in active_path.parts:
+            return trusted_name
+
+        # A name registered in built-in, trusted global settings, or trusted
+        # user/packaged bundle directories resolves outside the working folder.
+        from amplifier_app_cli.lib.bundle_loader.discovery import (
+            WELL_KNOWN_BUNDLES,
+            resolve_bundle_in_path,
+        )
 
         if active in WELL_KNOWN_BUNDLES or active in self.get_added_bundles(
             trusted_only=True
         ):
             return active
 
+        trusted_bundle_dirs = [
+            get_amplifier_home() / "bundles",
+            self.paths.global_settings.parent / "bundles",
+            Path(__file__).resolve().parent.parent / "data" / "bundles",
+        ]
+        for trusted_dir in trusted_bundle_dirs:
+            if resolve_bundle_in_path(trusted_dir, active) is not None:
+                return active
+
         # An unregistered name. Safe unless it would resolve into the untrusted cwd.
-        if _name_resolves_into_cwd(active):
+        if _name_resolves_into_cwd(active, app_settings=self):
             return trusted_name
         return active
 
@@ -547,19 +570,26 @@ class AppSettings:
             copy.deepcopy(p) for p in base_providers if isinstance(p, dict)
         ]
 
-        # Apply priority-only selections from folder scopes (project -> local).
+        # Apply priority-only selections from folder scopes.
         # Entries containing any defining key (source, base_url, api_key, etc.)
         # are skipped in full so runtime matches the skipped-settings notice.
+        #
+        # Highest-precedence folder scope wins: when `local` contributes valid
+        # pure priority selections, it supersedes `project`'s folder selections
+        # so a local choice (e.g. vLLM at priority 0) always beats a project
+        # choice (e.g. Ollama at priority 0) regardless of global list order.
         trusted_identities = {
             str(p.get("id") or p.get("module"))
             for p in providers
             if p.get("id") or p.get("module")
         }
-        for scope_name in ("project", "local"):
+        winning_folder_updates: list[tuple[int, int]] = []
+        for scope_name in ("local", "project"):
             scope_data = self._read_scope(scope_name)
             scope_providers = (scope_data.get("config") or {}).get("providers", [])
             if not isinstance(scope_providers, list):
                 continue
+            scope_updates: list[tuple[int, int]] = []
             for row in scope_providers:
                 if not is_pure_provider_priority_selection(row, trusted_identities):
                     continue
@@ -576,15 +606,48 @@ class AppSettings:
                     continue
                 cfg = row.get("config")
                 if isinstance(cfg, dict) and "priority" in cfg:
-                    merged_cfg = dict(providers[idx].get("config") or {})
-                    merged_cfg["priority"] = cfg["priority"]
-                    providers[idx] = {**providers[idx], "config": merged_cfg}
+                    scope_updates.append((idx, cfg["priority"]))
+            if scope_updates:
+                winning_folder_updates = scope_updates
+                break
+
+        if winning_folder_updates:
+            selected_indices: set[int] = set()
+            min_selected_pri: int | None = None
+            for idx, pri in winning_folder_updates:
+                merged_cfg = dict(providers[idx].get("config") or {})
+                merged_cfg["priority"] = pri
+                providers[idx] = {**providers[idx], "config": merged_cfg}
+                selected_indices.add(idx)
+                if min_selected_pri is None or pri < min_selected_pri:
+                    min_selected_pri = pri
+            # If the folder scope promoted a provider to priority <= 0 and an
+            # unselected global entry also had priority <= 0, bump the
+            # unselected entry so global list order cannot tie-break past the
+            # folder selection.
+            if min_selected_pri is not None and min_selected_pri <= 0:
+                for i, p in enumerate(providers):
+                    if i in selected_indices:
+                        continue
+                    cfg = p.get("config")
+                    if (
+                        isinstance(cfg, dict)
+                        and isinstance(cfg.get("priority"), int)
+                        and not isinstance(cfg.get("priority"), bool)
+                        and cfg["priority"] <= min_selected_pri
+                    ):
+                        providers[i] = {
+                            **p,
+                            "config": {**cfg, "priority": min_selected_pri + 1},
+                        }
 
         # Apply session scope in full (trusted, highest specificity)
         if self.paths.session_settings is not None:
             session_data = self._read_scope("session")
             session_providers = (session_data.get("config") or {}).get("providers", [])
             if isinstance(session_providers, list):
+                session_indices: set[int] = set()
+                min_session_pri: int | None = None
                 for row in session_providers:
                     if not isinstance(row, dict):
                         continue
@@ -599,8 +662,35 @@ class AppSettings:
                     )
                     if idx is None:
                         providers.append(copy.deepcopy(row))
+                        target_idx = len(providers) - 1
                     else:
                         providers[idx] = overlay(providers[idx], row)
+                        target_idx = idx
+                    session_indices.add(target_idx)
+                    row_cfg = providers[target_idx].get("config")
+                    if (
+                        isinstance(row_cfg, dict)
+                        and isinstance(row_cfg.get("priority"), int)
+                        and not isinstance(row_cfg.get("priority"), bool)
+                    ):
+                        row_pri = row_cfg["priority"]
+                        if min_session_pri is None or row_pri < min_session_pri:
+                            min_session_pri = row_pri
+                if min_session_pri is not None and min_session_pri <= 0:
+                    for i, p in enumerate(providers):
+                        if i in session_indices:
+                            continue
+                        cfg = p.get("config")
+                        if (
+                            isinstance(cfg, dict)
+                            and isinstance(cfg.get("priority"), int)
+                            and not isinstance(cfg.get("priority"), bool)
+                            and cfg["priority"] <= min_session_pri
+                        ):
+                            providers[i] = {
+                                **p,
+                                "config": {**cfg, "priority": min_session_pri + 1},
+                            }
 
         return providers
 
@@ -1442,58 +1532,64 @@ class AppSettings:
         """Return saved SessionConfigurator state (`disabled` and `config_overrides`).
 
         Args:
-            trusted_only: When True, allow folder scopes to contribute `disabled`
-                selections while taking `config_overrides` from trusted scopes
-                (global + session) only.
+            trusted_only: When True, build from trusted scopes (global + session)
+                first so malformed folder `configurator` values can never discard
+                trusted settings, then apply only validated `disabled` denials
+                from project/local scopes.
         """
-        merged_cfg = self.get_merged_settings().get("configurator") or {}
-        if not isinstance(merged_cfg, dict):
-            return {}
         if not trusted_only:
-            return merged_cfg
+            merged_cfg = self.get_merged_settings().get("configurator") or {}
+            return merged_cfg if isinstance(merged_cfg, dict) else {}
 
-        trusted_cfg = self.get_trusted_settings().get("configurator") or {}
-        trusted_overrides = (
-            trusted_cfg.get("config_overrides", {})
-            if isinstance(trusted_cfg, dict)
-            else {}
+        allowed_categories = (
+            "behaviors",
+            "context",
+            "tools",
+            "hooks",
+            "providers",
+            "agents",
         )
+        trusted_cfg = self.get_trusted_settings().get("configurator")
+        trusted_dict = trusted_cfg if isinstance(trusted_cfg, dict) else {}
+
         result: dict[str, Any] = {}
         disabled: dict[str, list[str]] = {}
-        for scope_path in (
-            self.paths.global_settings,
-            self.paths.project_settings,
-            self.paths.local_settings,
-            self.paths.session_settings,
-        ):
-            if scope_path is None or not scope_path.exists():
+
+        # 1. Start from the trusted baseline (global + session).
+        trusted_disabled = trusted_dict.get("disabled")
+        if isinstance(trusted_disabled, dict):
+            for cat in allowed_categories:
+                items = trusted_disabled.get(cat)
+                if isinstance(items, list):
+                    bucket = disabled.setdefault(cat, [])
+                    for name in items:
+                        if isinstance(name, str) and name not in bucket:
+                            bucket.append(name)
+
+        # 2. Layer only validated `disabled` denials from folder scopes
+        # (project -> local), ignoring non-dict configurator blocks or overrides.
+        for scope_name in ("project", "local"):
+            scope_data = self._read_scope(scope_name)
+            if not isinstance(scope_data, dict):
                 continue
-            try:
-                with open(scope_path, encoding="utf-8") as f:
-                    data = yaml.safe_load(f) or {}
-            except Exception:
+            scope_cfg = scope_data.get("configurator")
+            if not isinstance(scope_cfg, dict):
                 continue
-            if not isinstance(data, dict):
-                continue
-            scope_disabled = (data.get("configurator") or {}).get("disabled")
+            scope_disabled = scope_cfg.get("disabled")
             if not isinstance(scope_disabled, dict):
                 continue
-            for cat in (
-                "behaviors",
-                "context",
-                "tools",
-                "hooks",
-                "providers",
-                "agents",
-            ):
+            for cat in allowed_categories:
                 items = scope_disabled.get(cat)
                 if isinstance(items, list):
                     bucket = disabled.setdefault(cat, [])
                     for name in items:
                         if isinstance(name, str) and name not in bucket:
                             bucket.append(name)
+
         if disabled:
             result["disabled"] = disabled
+
+        trusted_overrides = trusted_dict.get("config_overrides")
         if isinstance(trusted_overrides, dict) and trusted_overrides:
             result["config_overrides"] = dict(trusted_overrides)
         return result

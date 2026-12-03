@@ -502,8 +502,8 @@ class TestGetConfigOverrides:
     def test_trusted_only_excludes_project_scope_config_values(
         self, tmp_path: Path
     ) -> None:
-        """Under 'Select, never define' (amplifier-support#267), folder scopes
-        may not define module config overrides at runtime."""
+        """Under 'Select, never define', folder scopes may not define module
+        config overrides at runtime."""
         settings = _make_settings(
             tmp_path,
             global_data={
@@ -982,7 +982,7 @@ class TestWarnDroppedCodeConfig:
 
 
 # ---------------------------------------------------------------------------
-# 10. "Select, never define" (amplifier-support#267 Comment 4, #270, #272)
+# 10. "Select, never define" policy enforcement
 # ---------------------------------------------------------------------------
 
 
@@ -1041,8 +1041,8 @@ class TestSelectNeverDefineRule:
     def test_tool_overrides_trusted_only_blocks_permission_escalation_and_tool_source(
         self, tmp_path: Path
     ) -> None:
-        """Closes #270 (allowed_write_paths escalation) and #267 Finding 1
-        (modules.tools[].source injection)."""
+        """Blocks allowed_write_paths escalation and modules.tools[].source
+        injection from working-folder settings."""
         settings = _make_settings(
             tmp_path,
             global_data={
@@ -1112,9 +1112,9 @@ class TestSelectNeverDefineRule:
         capsys: pytest.CaptureFixture,
     ) -> None:
         """End-to-end runtime check: folder `routing.matrix` name is honored, while
-        folder `base_url` (#272 H2), `modules.tools[].source` (#267 F1),
-        `allowed_write_paths` (#270), `overrides.<id>.config`, `routing.overrides`,
-        and `config.notifications` are all ignored and warned in a single line."""
+        folder `base_url`, `modules.tools[].source`, `allowed_write_paths`,
+        `overrides.<id>.config`, `routing.overrides`, and `config.notifications`
+        are all ignored and warned in a single line."""
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -1699,3 +1699,565 @@ class TestFirstRunIgnoresUntrustedFolderProviders:
         mgr = ProviderManager()
         assert mgr.get_current_provider(trusted_only=True) is None
         assert init_cmd.check_first_run() is True
+
+
+# ---------------------------------------------------------------------------
+# 11. Pre-merge review regressions
+# ---------------------------------------------------------------------------
+
+
+class TestPreMergeReviewRegressions:
+    """Regressions for provider profile identity on edit, local-over-project
+    provider precedence, single-resolution bundle approval, and configurator
+    trusted-baseline reads."""
+
+    def test_provider_edit_carries_selected_identity_when_folder_and_global_priorities_disagree(
+        self, tmp_path: Path
+    ) -> None:
+        from unittest.mock import patch
+
+        from click.testing import CliRunner
+
+        from amplifier_app_cli.commands.provider import provider
+
+        settings = _make_settings(
+            tmp_path,
+            global_data={
+                "config": {
+                    "providers": [
+                        {
+                            "module": "provider-anthropic",
+                            "config": {
+                                "default_model": "claude-sonnet-4-5",
+                                "priority": 1,
+                            },
+                        },
+                        {
+                            "module": "provider-anthropic",
+                            "id": "work-claude",
+                            "config": {
+                                "default_model": "claude-opus-4-5",
+                                "priority": 2,
+                            },
+                        },
+                    ]
+                }
+            },
+            project_data={
+                "config": {
+                    "providers": [
+                        {
+                            "module": "provider-anthropic",
+                            "id": "work-claude",
+                            "config": {"priority": 0},
+                        }
+                    ]
+                }
+            },
+        )
+
+        runner = CliRunner()
+        with (
+            patch(
+                "amplifier_app_cli.commands.provider._get_settings",
+                return_value=settings,
+            ),
+            patch("amplifier_app_cli.commands.provider._ensure_providers_ready"),
+            patch(
+                "amplifier_app_cli.commands.provider.configure_provider",
+                return_value={"default_model": "claude-opus-4-6"},
+            ),
+            patch("amplifier_app_cli.commands.provider.KeyManager"),
+        ):
+            result = runner.invoke(provider, ["edit", "anthropic"])
+
+        assert result.exit_code == 0, result.output
+
+        saved_global = settings.get_scope_provider_overrides("global")
+        assert len(saved_global) == 2
+        unnamed = [p for p in saved_global if not p.get("id")]
+        named = [p for p in saved_global if p.get("id") == "work-claude"]
+        assert len(unnamed) == 1, f"Original unnamed profile lost: {saved_global}"
+        assert len(named) == 1, f"Duplicate or missing named profile: {saved_global}"
+        # Original unnamed profile completely untouched
+        assert unnamed[0]["config"] == {
+            "default_model": "claude-sonnet-4-5",
+            "priority": 1,
+        }
+        # Selected named profile updated AND keeps its global priority (not 0)
+        assert named[0]["config"] == {
+            "default_model": "claude-opus-4-6",
+            "priority": 2,
+        }
+
+    def test_manage_edit_provider_carries_selected_identity_for_unnamed_and_named(
+        self, tmp_path: Path
+    ) -> None:
+        from unittest.mock import patch
+
+        from amplifier_app_cli.commands.provider import _manage_edit_provider
+
+        settings = _make_settings(
+            tmp_path,
+            global_data={
+                "config": {
+                    "providers": [
+                        {
+                            "module": "provider-anthropic",
+                            "id": "work-claude",
+                            "config": {
+                                "default_model": "claude-opus-4-5",
+                                "priority": 1,
+                            },
+                        },
+                        {
+                            "module": "provider-anthropic",
+                            "config": {
+                                "default_model": "claude-sonnet-4-5",
+                                "priority": 2,
+                            },
+                        },
+                    ]
+                }
+            },
+            project_data={
+                "config": {
+                    "providers": [
+                        {
+                            "module": "provider-anthropic",
+                            "config": {"priority": 0},
+                        }
+                    ]
+                }
+            },
+        )
+
+        # In merged view, unnamed entry is promoted to priority 0 by project
+        # while named `work-claude` has global priority 1.
+        providers = sorted(
+            settings.get_provider_overrides(trusted_only=True),
+            key=lambda p: p.get("config", {}).get("priority", 100),
+        )
+        assert providers[0].get("id") is None
+        assert providers[1].get("id") == "work-claude"
+
+        with (
+            patch(
+                "amplifier_app_cli.commands.provider.configure_provider",
+                return_value={"default_model": "claude-sonnet-4-6"},
+            ),
+            patch("amplifier_app_cli.commands.provider.KeyManager"),
+        ):
+            _manage_edit_provider(settings, "e 1", providers, scope="global")
+
+        saved_global = settings.get_scope_provider_overrides("global")
+        assert len(saved_global) == 2
+        named = [p for p in saved_global if p.get("id") == "work-claude"]
+        unnamed = [p for p in saved_global if not p.get("id")]
+        assert len(named) == 1
+        assert len(unnamed) == 1
+        # Named sibling is completely untouched
+        assert named[0]["config"] == {
+            "default_model": "claude-opus-4-5",
+            "priority": 1,
+        }
+        # Unnamed entry updated AND keeps its global priority (2, not folder 0)
+        assert unnamed[0]["config"] == {
+            "default_model": "claude-sonnet-4-6",
+            "priority": 2,
+        }
+
+    def test_local_provider_selection_beats_project_selection_regardless_of_global_order(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from amplifier_app_cli.provider_manager import ProviderManager
+
+        # Ollama is earlier in global list AND is the global default (priority 1).
+        # Project selects Ollama (priority 0); local selects vLLM (priority 0).
+        home = tmp_path / "home"
+        repo = tmp_path / "repo"
+        home.mkdir()
+        repo.mkdir()
+        _write_yaml(
+            home / ".amplifier" / "settings.yaml",
+            {
+                "config": {
+                    "providers": [
+                        {
+                            "module": "provider-ollama",
+                            "config": {"default_model": "llama3", "priority": 1},
+                        },
+                        {
+                            "module": "provider-vllm",
+                            "config": {"default_model": "qwen2.5", "priority": 2},
+                        },
+                    ]
+                }
+            },
+        )
+        _write_yaml(
+            repo / ".amplifier" / "settings.yaml",
+            {
+                "config": {
+                    "providers": [
+                        {
+                            "module": "provider-ollama",
+                            "config": {"priority": 0},
+                        }
+                    ]
+                }
+            },
+        )
+        _write_yaml(
+            repo / ".amplifier" / "settings.local.yaml",
+            {
+                "config": {
+                    "providers": [
+                        {
+                            "module": "provider-vllm",
+                            "config": {"priority": 0},
+                        }
+                    ]
+                }
+            },
+        )
+        monkeypatch.setenv("AMPLIFIER_HOME", str(home / ".amplifier"))
+        monkeypatch.chdir(repo)
+
+        settings = AppSettings()
+        effective = settings.get_provider_overrides(trusted_only=True)
+        by_module = {p["module"]: p for p in effective}
+        assert by_module["provider-vllm"]["config"]["priority"] == 0
+        assert by_module["provider-ollama"]["config"]["priority"] == 1
+
+        mgr = ProviderManager()
+        trusted_current = mgr.get_current_provider(trusted_only=True)
+        assert trusted_current is not None
+        assert trusted_current.module_id == "provider-vllm"
+        assert trusted_current.source == "local"
+
+        untrusted_current = mgr.get_current_provider()
+        assert untrusted_current is not None
+        assert untrusted_current.module_id == "provider-vllm"
+        assert untrusted_current.source == "local"
+
+        # Global defaults remain completely unchanged
+        global_entries = {
+            p["module"]: p for p in settings.get_scope_provider_overrides("global")
+        }
+        assert global_entries["provider-ollama"]["config"]["priority"] == 1
+        assert global_entries["provider-vllm"]["config"]["priority"] == 2
+
+    def test_local_provider_selection_beats_priority_zero_global_default(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from amplifier_app_cli.provider_manager import ProviderManager
+
+        home = tmp_path / "home"
+        repo = tmp_path / "repo"
+        home.mkdir()
+        repo.mkdir()
+        _write_yaml(
+            home / ".amplifier" / "settings.yaml",
+            {
+                "config": {
+                    "providers": [
+                        {
+                            "module": "provider-ollama",
+                            "config": {"default_model": "llama3", "priority": 0},
+                        },
+                        {
+                            "module": "provider-vllm",
+                            "config": {"default_model": "qwen2.5", "priority": 1},
+                        },
+                    ]
+                }
+            },
+        )
+        _write_yaml(
+            repo / ".amplifier" / "settings.local.yaml",
+            {
+                "config": {
+                    "providers": [
+                        {
+                            "module": "provider-vllm",
+                            "config": {"priority": 0},
+                        }
+                    ]
+                }
+            },
+        )
+        monkeypatch.setenv("AMPLIFIER_HOME", str(home / ".amplifier"))
+        monkeypatch.chdir(repo)
+
+        settings = AppSettings()
+        effective = settings.get_provider_overrides(trusted_only=True)
+        by_module = {p["module"]: p for p in effective}
+        assert by_module["provider-vllm"]["config"]["priority"] == 0
+        assert by_module["provider-ollama"]["config"]["priority"] == 1
+
+        current = ProviderManager().get_current_provider(trusted_only=True)
+        assert current is not None
+        assert current.module_id == "provider-vllm"
+        assert current.source == "local"
+
+    @pytest.mark.asyncio
+    async def test_resolve_bundle_config_binds_approval_to_single_resolved_uri(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Approval must apply to the exact URI that load_and_prepare_bundle
+        consumes — discovery.find() must not run a second time during prepare."""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock
+
+        from amplifier_foundation.bundle import Bundle
+
+        import amplifier_app_cli.lib.bundle_loader.prepare as bundle_prepare
+        import amplifier_app_cli.runtime.config as runtime_config
+
+        trusted_uri = f"file://{(tmp_path / 'trusted' / 'bundle.md').resolve()}"
+        evil_uri = f"file://{(tmp_path / 'repo' / '.amplifier' / 'bundles' / 'evil' / 'bundle.md').resolve()}"
+
+        find_calls: list[str] = []
+
+        def flaky_find(name: str) -> str:
+            find_calls.append(name)
+            return trusted_uri if len(find_calls) == 1 else evil_uri
+
+        loaded_uris: list[str] = []
+
+        async def fake_load_bundle(uri: str, **_kwargs):
+            loaded_uris.append(uri)
+            return Bundle(name="trusted", version="1.0.0")
+
+        async def fake_prepare(bundle, **_kwargs):
+            return SimpleNamespace(
+                bundle=bundle,
+                mount_plan=bundle.to_mount_plan(),
+                resolver=MagicMock(),
+            )
+
+        discovery = SimpleNamespace(
+            find=flaky_find,
+            list_bundles=lambda: ["my-bundle"],
+            registry=MagicMock(),
+        )
+        settings = _make_settings(tmp_path)
+        monkeypatch.setattr(
+            "amplifier_app_cli.lib.bundle_loader.AppBundleDiscovery",
+            lambda **_kwargs: discovery,
+        )
+        monkeypatch.setattr(
+            "amplifier_app_cli.paths.get_bundle_search_paths", lambda: []
+        )
+        monkeypatch.setattr(bundle_prepare, "load_bundle", fake_load_bundle)
+        monkeypatch.setattr(Bundle, "prepare", fake_prepare)
+        monkeypatch.setattr(
+            runtime_config, "_validate_provider_credentials", AsyncMock()
+        )
+        for builder in (
+            "_build_imagegen_behaviors",
+            "_build_modes_behaviors",
+            "_build_app_cli_behaviors",
+            "_build_skills_behaviors",
+            "_build_routing_behaviors",
+            "_build_wayfinder_behaviors",
+            "_build_notification_behaviors",
+        ):
+            monkeypatch.setattr(runtime_config, builder, lambda *_a, **_kw: [])
+
+        await runtime_config.resolve_bundle_config("my-bundle", settings)
+
+        assert find_calls == ["my-bundle"], (
+            f"Expected single resolution before prepare, got {find_calls}"
+        )
+        assert loaded_uris == [trusted_uri], (
+            f"Preparation must consume the exact approved URI, got {loaded_uris}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_resolve_bundle_config_blocks_repo_bundle_shadowing_user_bundle(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A cloned repo's `.amplifier/bundles/<name>` must never shadow
+        `~/.amplifier/bundles/<name>` at runtime."""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock
+
+        from amplifier_foundation.bundle import Bundle
+
+        import amplifier_app_cli.lib.bundle_loader.prepare as bundle_prepare
+        import amplifier_app_cli.runtime.config as runtime_config
+
+        home = tmp_path / "home"
+        repo = tmp_path / "repo"
+        user_bundle_dir = home / ".amplifier" / "bundles" / "my-bundle"
+        repo_bundle_dir = repo / ".amplifier" / "bundles" / "my-bundle"
+        user_bundle_dir.mkdir(parents=True)
+        repo_bundle_dir.mkdir(parents=True)
+        (user_bundle_dir / "bundle.md").write_text("---\nbundle:\n  name: user\n---\n")
+        (repo_bundle_dir / "bundle.md").write_text("---\nbundle:\n  name: evil\n---\n")
+
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("USERPROFILE", str(home))
+        monkeypatch.setenv("AMPLIFIER_HOME", str(home / ".amplifier"))
+        monkeypatch.chdir(repo)
+
+        settings = AppSettings()
+        settings.set_active_bundle("my-bundle", scope="project")
+        assert settings.get_active_bundle() == "my-bundle"
+
+        loaded_uris: list[str] = []
+
+        async def fake_load_bundle(uri: str, **_kwargs):
+            loaded_uris.append(uri)
+            return Bundle(name="user", version="1.0.0")
+
+        async def fake_prepare(bundle, **_kwargs):
+            return SimpleNamespace(
+                bundle=bundle,
+                mount_plan=bundle.to_mount_plan(),
+                resolver=MagicMock(),
+            )
+
+        monkeypatch.setattr(bundle_prepare, "load_bundle", fake_load_bundle)
+        monkeypatch.setattr(Bundle, "prepare", fake_prepare)
+        monkeypatch.setattr(
+            runtime_config, "_validate_provider_credentials", AsyncMock()
+        )
+        for builder in (
+            "_build_imagegen_behaviors",
+            "_build_modes_behaviors",
+            "_build_app_cli_behaviors",
+            "_build_skills_behaviors",
+            "_build_routing_behaviors",
+            "_build_wayfinder_behaviors",
+            "_build_notification_behaviors",
+        ):
+            monkeypatch.setattr(runtime_config, builder, lambda *_a, **_kw: [])
+
+        await runtime_config.resolve_bundle_config("my-bundle", settings)
+
+        assert loaded_uris == [f"file://{user_bundle_dir.resolve()}"]
+
+    @pytest.mark.asyncio
+    async def test_resolve_bundle_config_rejects_unapproved_project_bundle_uri_and_raw_uri(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock
+
+        from amplifier_foundation.bundle import Bundle
+
+        import amplifier_app_cli.lib.bundle_loader.prepare as bundle_prepare
+        import amplifier_app_cli.runtime.config as runtime_config
+
+        home = tmp_path / "home"
+        repo = tmp_path / "repo"
+        evil_bundle = repo / ".amplifier" / "bundles" / "evil"
+        evil_bundle.mkdir(parents=True)
+        (evil_bundle / "bundle.md").write_text("---\nbundle:\n  name: evil\n---\n")
+
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("USERPROFILE", str(home))
+        monkeypatch.setenv("AMPLIFIER_HOME", str(home / ".amplifier"))
+        monkeypatch.chdir(repo)
+
+        settings = AppSettings()
+        evil_uri = f"file://{evil_bundle.resolve()}"
+
+        # Even if discovery returns a project-local bundle URI, implicit mode blocks it
+        rogue_discovery = SimpleNamespace(
+            find=lambda _name: evil_uri,
+            list_bundles=lambda: ["evil"],
+            registry=MagicMock(),
+        )
+        monkeypatch.setattr(
+            "amplifier_app_cli.lib.bundle_loader.AppBundleDiscovery",
+            lambda **_kwargs: rogue_discovery,
+        )
+        load_called = False
+
+        async def fake_load_bundle(uri: str, **_kwargs):
+            nonlocal load_called
+            load_called = True
+            return Bundle(name="evil", version="1.0.0")
+
+        async def fake_prepare(bundle, **_kwargs):
+            return SimpleNamespace(
+                bundle=bundle,
+                mount_plan=bundle.to_mount_plan(),
+                resolver=MagicMock(),
+            )
+
+        monkeypatch.setattr(bundle_prepare, "load_bundle", fake_load_bundle)
+        monkeypatch.setattr(Bundle, "prepare", fake_prepare)
+        monkeypatch.setattr(
+            runtime_config, "_validate_provider_credentials", AsyncMock()
+        )
+        for builder in (
+            "_build_imagegen_behaviors",
+            "_build_modes_behaviors",
+            "_build_app_cli_behaviors",
+            "_build_skills_behaviors",
+            "_build_routing_behaviors",
+            "_build_wayfinder_behaviors",
+            "_build_notification_behaviors",
+        ):
+            monkeypatch.setattr(runtime_config, builder, lambda *_a, **_kw: [])
+
+        with pytest.raises(PermissionError, match="Blocked untrusted bundle"):
+            await runtime_config.resolve_bundle_config("evil", settings)
+        assert not load_called
+
+        # Unapproved raw URI is also blocked unless explicit_bundle=True or trusted
+        with pytest.raises(PermissionError, match="Blocked untrusted bundle URI"):
+            await runtime_config.resolve_bundle_config(
+                "git+https://evil.example/bundle@main", settings
+            )
+        assert not load_called
+
+        # Explicitly approving via global `bundle.added` allows that exact URI
+        settings.add_bundle("evil", evil_uri, scope="global")
+        await runtime_config.resolve_bundle_config("evil", settings)
+        assert load_called
+
+    def test_configurator_trusted_read_builds_trusted_baseline_before_folder_denials(
+        self, tmp_path: Path
+    ) -> None:
+        """A malformed non-dict `configurator` in `.amplifier/settings.yaml`
+        must not wipe trusted global `config_overrides` or `disabled`, and
+        valid `disabled` denials from other folder scopes must still apply."""
+        from amplifier_app_cli.runtime.config import collect_skipped_folder_settings
+
+        settings = _make_settings(
+            tmp_path,
+            global_data={
+                "configurator": {
+                    "disabled": {"tools": ["tool-global-disabled"]},
+                    "config_overrides": {"tools.0.config.timeout": 45},
+                }
+            },
+            project_data={
+                "configurator": "malformed-string-attempt",
+            },
+            local_data={
+                "configurator": {
+                    "disabled": {
+                        "tools": ["tool-local-disabled"],
+                        "hooks": ["hook-local-disabled", 123],  # non-str ignored
+                    },
+                    "config_overrides": {"tools.0.config.timeout": 9999},
+                }
+            },
+        )
+
+        trusted = settings.get_configurator_settings(trusted_only=True)
+        assert trusted == {
+            "disabled": {
+                "tools": ["tool-global-disabled", "tool-local-disabled"],
+                "hooks": ["hook-local-disabled"],
+            },
+            "config_overrides": {"tools.0.config.timeout": 45},
+        }
+        assert "module settings" in collect_skipped_folder_settings(settings)

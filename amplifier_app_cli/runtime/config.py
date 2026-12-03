@@ -169,10 +169,25 @@ def collect_skipped_folder_settings(app_settings: AppSettings) -> list[str]:
                         _add("module sources")
 
         layer_configurator = layer.get("configurator")
-        if isinstance(layer_configurator, dict) and layer_configurator.get(
-            "config_overrides"
-        ):
-            _add("module settings")
+        if layer_configurator is not None:
+            if not isinstance(layer_configurator, dict):
+                _add("module settings")
+            else:
+                if layer_configurator.get("config_overrides"):
+                    _add("module settings")
+                elif "config_overrides" in layer_configurator and not isinstance(
+                    layer_configurator["config_overrides"], dict
+                ):
+                    _add("module settings")
+                if any(
+                    k not in ("disabled", "config_overrides")
+                    for k in layer_configurator
+                ):
+                    _add("module settings")
+                if "disabled" in layer_configurator and not isinstance(
+                    layer_configurator["disabled"], dict
+                ):
+                    _add("module settings")
 
     if app_settings.get_config_overrides() != app_settings.get_config_overrides(
         trusted_only=True
@@ -239,6 +254,109 @@ def _warn_dropped_code_config(
         )
 
 
+def _normalize_bundle_uri(uri: str) -> str:
+    """Normalize local file:// URIs to resolved paths for exact comparison."""
+    if uri.startswith("file://"):
+        from ..lib.bundle_loader.discovery import _file_uri_to_path_str
+
+        try:
+            return f"file://{Path(_file_uri_to_path_str(uri)).resolve()}"
+        except OSError:
+            return uri
+    return uri
+
+
+def _resolve_and_approve_bundle_uri(
+    bundle_name: str,
+    discovery: Any,
+    app_settings: AppSettings,
+    *,
+    explicit_bundle: bool = False,
+) -> str | None:
+    """Resolve ``bundle_name`` once and bind approval to that exact URI.
+
+    Returns the concrete URI to hand directly to ``load_and_prepare_bundle()``
+    so preparation consumes the exact source that passed trust validation
+    without a second lookup. Returns ``None`` only when ``discovery`` is a test
+    double whose ``find`` does not return a string URI.
+    """
+    from ..lib.bundle_loader.discovery import is_uri_in_untrusted_project_bundles
+    from ..lib.settings import BUNDLE_URI_PREFIXES
+
+    get_added = getattr(app_settings, "get_added_bundles", None)
+    trusted_added = get_added(trusted_only=True) if callable(get_added) else {}
+    trusted_added_norm = (
+        {
+            k: _normalize_bundle_uri(v)
+            for k, v in trusted_added.items()
+            if isinstance(v, str)
+        }
+        if isinstance(trusted_added, dict)
+        else {}
+    )
+    get_active = getattr(app_settings, "get_active_bundle", None)
+    trusted_active = None
+    if callable(get_active):
+        try:
+            trusted_active = get_active(trusted_only=True)
+        except TypeError:
+            trusted_active = get_active()
+    trusted_active_norm = (
+        _normalize_bundle_uri(trusted_active)
+        if isinstance(trusted_active, str)
+        else None
+    )
+
+    if bundle_name.startswith(BUNDLE_URI_PREFIXES):
+        resolved_uri = bundle_name
+        if not explicit_bundle:
+            norm = _normalize_bundle_uri(resolved_uri)
+            approved = (
+                norm == trusted_active_norm
+                or norm in trusted_added_norm.values()
+            )
+            if not approved:
+                raise PermissionError(
+                    f"Blocked untrusted bundle URI '{bundle_name}'. "
+                    "Register bundles in ~/.amplifier/settings.yaml (`amplifier bundle add`) "
+                    "or pass `--bundle` explicitly."
+                )
+        return resolved_uri
+
+    find_fn = getattr(discovery, "find", None)
+    if not callable(find_fn):
+        return None
+
+    found = find_fn(bundle_name)
+    if found is None:
+        list_bundles = getattr(discovery, "list_bundles", None)
+        available = list_bundles() if callable(list_bundles) else []
+        raise FileNotFoundError(
+            f"Bundle '{bundle_name}' not found. "
+            f"Available bundles: {', '.join(available) if available else 'none'}"
+        )
+    if not isinstance(found, str):
+        # Test double (e.g. MagicMock) where load_and_prepare_bundle is also mocked
+        return None
+
+    resolved_uri = found
+    if not explicit_bundle and is_uri_in_untrusted_project_bundles(
+        resolved_uri, app_settings=app_settings
+    ):
+        norm = _normalize_bundle_uri(resolved_uri)
+        approved = (
+            trusted_added_norm.get(bundle_name) == norm
+            or norm == trusted_active_norm
+        )
+        if not approved:
+            raise PermissionError(
+                f"Blocked untrusted bundle '{bundle_name}' resolving inside "
+                ".amplifier/bundles/. Register it in ~/.amplifier/settings.yaml "
+                "(`amplifier bundle add`) or pass `--bundle` explicitly."
+            )
+    return resolved_uri
+
+
 async def resolve_bundle_config(
     bundle_name: str,
     app_settings: AppSettings,
@@ -246,12 +364,13 @@ async def resolve_bundle_config(
     *,
     session_id: str | None = None,
     project_slug: str | None = None,
+    explicit_bundle: bool = False,
 ) -> tuple[dict[str, Any], PreparedBundle]:
     """Resolve configuration from bundle using foundation's prepare workflow.
 
     This is the CORRECT way to use bundles with remote modules:
-    1. Discover bundle URI via CLI search paths
-    2. Load bundle via foundation (handles file://, git+, http://, zip+)
+    1. Discover and trust-check the bundle URI once via CLI search paths
+    2. Load that exact URI via foundation (handles file://, git+, http://, zip+)
     3. Prepare: download modules from git sources, install deps
     4. Return mount plan AND PreparedBundle for session creation
 
@@ -261,6 +380,8 @@ async def resolve_bundle_config(
         console: Optional console for status messages.
         session_id: Optional session ID to include session-scoped tool overrides.
         project_slug: Optional project slug (required if session_id provided).
+        explicit_bundle: True when the user explicitly passed ``--bundle`` or
+            resumed a saved session from user-owned session metadata.
 
     Returns:
         Tuple of (mount_plan_config, PreparedBundle).
@@ -269,13 +390,32 @@ async def resolve_bundle_config(
 
     Raises:
         FileNotFoundError: If bundle not found.
+        PermissionError: If bundle resolves to an unapproved working-folder source.
         RuntimeError: If preparation fails.
     """
     from ..lib.bundle_loader import AppBundleDiscovery
+    from ..lib.bundle_loader.discovery import exclude_project_bundle_paths
     from ..lib.bundle_loader.prepare import load_and_prepare_bundle
     from ..paths import get_bundle_search_paths
 
-    discovery = AppBundleDiscovery(search_paths=get_bundle_search_paths())
+    search_paths = get_bundle_search_paths()
+    if not explicit_bundle:
+        # SECURITY: Exclude working-directory `.amplifier/bundles/` from
+        # implicit discovery so a cloned repo cannot shadow global/built-in
+        # bundles or introduce unapproved bundle code.
+        search_paths = exclude_project_bundle_paths(
+            search_paths, app_settings=app_settings
+        )
+
+    discovery = AppBundleDiscovery(
+        search_paths=search_paths, app_settings=app_settings
+    )
+    resolved_uri = _resolve_and_approve_bundle_uri(
+        bundle_name,
+        discovery,
+        app_settings,
+        explicit_bundle=explicit_bundle,
+    )
 
     # Set up progress spinner for bundle preparation
     status = None
@@ -398,14 +538,20 @@ async def resolve_bundle_config(
         # If compose_behaviors is provided, those behaviors are composed onto the bundle
         # BEFORE prepare() runs, so their modules get installed correctly
         # If combined_sources is provided, module sources are resolved before download
+        # Pass the single approved `resolved_uri` so preparation never re-resolves.
+        prepare_kwargs: dict[str, Any] = {
+            "compose_behaviors": compose_behaviors if compose_behaviors else None,
+            "compose_defaults": compose_defaults or None,
+            "source_overrides": combined_sources if combined_sources else None,
+            "bundle_source_overrides": bundle_sources if bundle_sources else None,
+            "progress_callback": _on_progress if status else None,
+        }
+        if resolved_uri is not None:
+            prepare_kwargs["resolved_uri"] = resolved_uri
         prepared = await load_and_prepare_bundle(
             bundle_name,
             discovery,
-            compose_behaviors=compose_behaviors if compose_behaviors else None,
-            compose_defaults=compose_defaults or None,
-            source_overrides=combined_sources if combined_sources else None,
-            bundle_source_overrides=bundle_sources if bundle_sources else None,
-            progress_callback=_on_progress if status else None,
+            **prepare_kwargs,
         )
         try:
             prepared._skipped_folder_settings = skipped_folder_settings  # type: ignore[attr-defined]
@@ -423,8 +569,8 @@ async def resolve_bundle_config(
             status.stop()
 
     # SECURITY: trusted_only=True — under "Select, never define", folder scopes
-    # cannot inject tool module sources (#267) or widen filesystem permissions
-    # (#270); trusted global/session `modules.tools` declarations still work.
+    # cannot inject tool module sources or widen filesystem permissions; trusted
+    # global/session `modules.tools` declarations still work.
     tool_overrides = app_settings.get_tool_overrides(
         session_id=session_id, project_slug=project_slug, trusted_only=True
     )
@@ -2177,6 +2323,7 @@ async def resolve_config_async(
     console: Console | None = None,
     session_id: str | None = None,
     project_slug: str | None = None,
+    explicit_bundle: bool = False,
 ) -> tuple[dict[str, Any], "PreparedBundle | None"]:
     """Unified config resolution (async) - THE golden path for all config loading.
 
@@ -2192,10 +2339,13 @@ async def resolve_config_async(
         console: Optional console for output
         session_id: Optional session ID for session-scoped tool overrides
         project_slug: Optional project slug (required if session_id provided)
+        explicit_bundle: True when the user explicitly passed ``--bundle`` or
+            resumed a saved session from user-owned session metadata.
 
     Returns:
         Tuple of (config_data dict, PreparedBundle)
     """
+    extra: dict[str, Any] = {"explicit_bundle": True} if explicit_bundle else {}
     if bundle_name:
         # Bundle mode: use resolve_bundle_config which handles:
         # - Git module downloads
@@ -2207,6 +2357,7 @@ async def resolve_config_async(
             console=console,
             session_id=session_id,
             project_slug=project_slug,
+            **extra,
         )
         return config_data, prepared_bundle
     else:
@@ -2221,6 +2372,7 @@ async def resolve_config_async(
             console=console,
             session_id=session_id,
             project_slug=project_slug,
+            **extra,
         )
         return config_data, prepared_bundle
 
@@ -2232,6 +2384,7 @@ def resolve_config(
     console: Console | None = None,
     session_id: str | None = None,
     project_slug: str | None = None,
+    explicit_bundle: bool = False,
 ) -> tuple[dict[str, Any], "PreparedBundle | None"]:
     """Unified config resolution (sync wrapper) - THE golden path for all config loading.
 
@@ -2244,6 +2397,8 @@ def resolve_config(
         console: Optional console for output
         session_id: Optional session ID for session-scoped tool overrides
         project_slug: Optional project slug (required if session_id provided)
+        explicit_bundle: True when the user explicitly passed ``--bundle`` or
+            resumed a saved session from user-owned session metadata.
 
     Returns:
         Tuple of (config_data dict, PreparedBundle)
@@ -2259,6 +2414,7 @@ def resolve_config(
     original_level = asyncio_logger.level
     asyncio_logger.setLevel(logging.CRITICAL)
     try:
+        extra: dict[str, Any] = {"explicit_bundle": True} if explicit_bundle else {}
         result = asyncio.run(
             resolve_config_async(
                 bundle_name=bundle_name,
@@ -2266,6 +2422,7 @@ def resolve_config(
                 console=console,
                 session_id=session_id,
                 project_slug=project_slug,
+                **extra,
             )
         )
         # Force GC while logger is suppressed to clean up orphaned httpx clients

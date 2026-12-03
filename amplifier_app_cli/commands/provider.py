@@ -77,6 +77,64 @@ def _display_name(module_id: str) -> str:
     return module_id.replace("provider-", "")
 
 
+def _find_global_target_entry(
+    global_providers: list[dict[str, Any]],
+    selected_entry: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Find the exact global profile corresponding to a selected provider entry.
+
+    Unlike ``_find_provider_entry(global_providers, name)``, this carries the
+    selected profile's stable identity through to the save path so differing
+    folder vs. global priorities can never redirect an edit onto a sibling
+    profile of the same module.
+    """
+    selected_id = selected_entry.get("id")
+    if selected_id:
+        for candidate in global_providers:
+            if candidate.get("id") == selected_id:
+                return candidate
+        return None
+
+    module_id = selected_entry.get("module")
+    unnamed_candidates = [
+        p
+        for p in global_providers
+        if not p.get("id") and p.get("module") == module_id
+    ]
+    if not unnamed_candidates:
+        return None
+    if len(unnamed_candidates) == 1:
+        return unnamed_candidates[0]
+
+    # Rare legacy case: multiple unnamed profiles for the same module in global.
+    # Match by pre-edit non-priority config (and source) first so we update the
+    # exact profile opened in the wizard, falling back to lowest priority number.
+    def _non_priority_signature(
+        item: dict[str, Any],
+    ) -> tuple[Any, dict[str, Any]]:
+        cfg = item.get("config")
+        stripped = (
+            {k: v for k, v in cfg.items() if k != "priority"}
+            if isinstance(cfg, dict)
+            else {}
+        )
+        return (item.get("source"), stripped)
+
+    selected_sig = _non_priority_signature(selected_entry)
+    exact_matches = [
+        p for p in unnamed_candidates if _non_priority_signature(p) == selected_sig
+    ]
+    pool = exact_matches or unnamed_candidates
+    return min(
+        pool,
+        key=lambda p: (
+            p.get("config", {}).get("priority", 100)
+            if isinstance(p.get("config"), dict)
+            else 100
+        ),
+    )
+
+
 def _find_provider_entry(
     providers: list[dict[str, Any]], name: str
 ) -> dict[str, Any] | None:
@@ -990,35 +1048,17 @@ def provider_edit(name: str, scope: str) -> None:
     if entry.get("source"):
         updated_entry["source"] = entry["source"]
 
-    # Update in settings — replace the matching entry in the target scope.
-    #
-    # We must replace the SAME entry that was resolved (by priority) above
-    # for reading, not independently re-match `name` against each candidate
-    # in isolation. Re-matching `_find_provider_entry([p], name)` per
-    # iteration discards the priority tie-break: with 2+ id-less/module-
-    # matching instances, whichever happens to be first in scope_providers
-    # would "match" regardless of which entry was actually read into the
-    # wizard, silently overwriting the wrong instance (see PR history in
-    # resolve_provider_entry()'s docstring for the read-side version of this
-    # anti-pattern).
-    #
-    # Fix: resolve the target entry ONCE against the full scope_providers
-    # list (same priority-based algorithm used for the read above, applied
-    # to this specific scope), then replace by object identity. entry
-    # objects returned by resolve_provider_entry()/_find_provider_entry()
-    # are references into the list passed in — never copies — so identity
-    # comparison against scope_providers is reliable.
+    # Update in global settings by matching the selected profile's stable
+    # identity (never re-resolving `name` against global priorities, which can
+    # differ from folder-merged priorities and overwrite a sibling profile).
     target_scope = cast(Scope, scope)
     global_providers = settings.get_scope_provider_overrides("global")
-    target_entry = _find_provider_entry(global_providers, name)
+    target_entry = _find_global_target_entry(global_providers, entry)
 
-    # Preserve global priority in ~/.amplifier/settings.yaml when target_scope
-    # is project/local so other folders keep their global default.
-    if (
-        target_scope != "global"
-        and target_entry is not None
-        and isinstance(target_entry.get("config"), dict)
-    ):
+    # Preserve the profile's stored global priority in ~/.amplifier/settings.yaml
+    # so a folder-level priority selection (e.g. priority: 0) never leaks into
+    # global settings and alters the user's global default in other folders.
+    if target_entry is not None and isinstance(target_entry.get("config"), dict):
         updated_entry = {
             **updated_entry,
             "config": {
@@ -1743,33 +1783,13 @@ def _manage_edit_provider(
     if entry.get("source"):
         updated_entry["source"] = entry["source"]
 
-    # Update in settings — replace the matching entry in the target scope.
-    #
-    # Same anti-pattern (and same fix) as provider_edit(): the write-back
-    # must target the SAME entry that was resolved for reading, not
-    # independently re-match `name` against each per-scope candidate in
-    # isolation. Here `entry` was selected via list index into the merged,
-    # cross-scope `providers` view (settings.get_provider_overrides()) --
-    # which can itself have already collapsed 2+ id-less same-module
-    # instances into a single deep-merged row (see
-    # AppSettings._merge_provider_lists()). Re-matching `name` per
-    # candidate against the RAW per-scope list
-    # (`_find_provider_entry([p], name)`) discards any tie-break and hits
-    # whichever raw entry happens to be first in list order, regardless of
-    # which instance's values were actually shown to the user.
-    #
-    # Fix: resolve the target entry ONCE against the full scope_providers
-    # list (the same priority-based algorithm used elsewhere), then
-    # replace by object identity.
-    name = entry.get("id") or _display_name(module_id)
+    # Update in global settings by matching the selected profile's stable
+    # identity (never re-resolving by display name against global priorities,
+    # which can redirect an edit onto a sibling profile of the same module).
     global_providers = settings.get_scope_provider_overrides("global")
-    target_entry = _find_provider_entry(global_providers, name)
+    target_entry = _find_global_target_entry(global_providers, entry)
 
-    if (
-        scope != "global"
-        and target_entry is not None
-        and isinstance(target_entry.get("config"), dict)
-    ):
+    if target_entry is not None and isinstance(target_entry.get("config"), dict):
         updated_entry = {
             **updated_entry,
             "config": {

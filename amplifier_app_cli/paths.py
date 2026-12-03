@@ -468,11 +468,10 @@ def create_foundation_resolver() -> "FoundationSettingsResolver":
             """Get module source from CLI settings (trusted scopes only at run time)."""
             return self.get_module_sources(trusted_only=True).get(module_id)
 
-    # SECURITY: workspace_dir=None — under amplifier-support#267, the main CLI
-    # never auto-loads Python modules from the working directory's
-    # `.amplifier/modules/` (which a cloned repo controls). Local module
-    # overrides belong in global settings (`~/.amplifier/settings.yaml`) or an
-    # isolated DTU.
+    # SECURITY: workspace_dir=None — the main CLI never auto-loads Python
+    # modules from the working directory's `.amplifier/modules/` (which a
+    # cloned repo controls). Local module overrides belong in global settings
+    # (`~/.amplifier/settings.yaml`) or an isolated sandbox.
     return FoundationSettingsResolver(
         settings_provider=CLISettingsProvider(),
         workspace_dir=None,
