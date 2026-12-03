@@ -302,7 +302,7 @@ def prompt_first_run_init(console_arg: Console) -> bool:
         settings = _get_settings()
         provider_manage_loop(settings, scope="global")
         # Check if a provider was actually added
-        providers = settings.get_provider_overrides()
+        providers = settings.get_provider_overrides(trusted_only=True)
         return len(providers) > 0
     console_arg.print()
     console_arg.print("[yellow]Setup skipped.[/yellow] To configure later, run:")
@@ -461,7 +461,7 @@ def init_dashboard_loop(settings: AppSettings, scope: Scope = "global") -> None:
         console.print()
 
         # 1. Display provider summary table (condensed)
-        providers = settings.get_provider_overrides()
+        providers = settings.get_provider_overrides(trusted_only=True)
         if not providers:
             console.print("  [yellow]No providers configured.[/yellow]\n")
         else:
@@ -508,7 +508,7 @@ def init_dashboard_loop(settings: AppSettings, scope: Scope = "global") -> None:
             console.print(table)
 
         # 2. Display routing summary (condensed resolution)
-        routing_config = settings.get_routing_config()
+        routing_config = settings.get_routing_config(trusted_only=True)
         active_matrix = routing_config.get("matrix", "balanced")
         console.print(f"  Routing: [bold]{active_matrix}[/bold]")
 
@@ -581,7 +581,7 @@ def init_cmd() -> None:
     settings = _get_settings()
 
     # First-run: if no providers, go straight to provider manage
-    providers = settings.get_provider_overrides()
+    providers = settings.get_provider_overrides(trusted_only=True)
     if not providers:
         console.print(
             "\n  [yellow]No providers configured. Let's set one up:[/yellow]\n"

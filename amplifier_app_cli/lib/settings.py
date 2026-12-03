@@ -259,7 +259,16 @@ class AppSettings:
             # Raw URI from project/local scope only -> code from the cwd. Drop it.
             return trusted_name
 
-        # A name. Safe unless it would resolve into the untrusted cwd.
+        # A name registered in built-in or trusted global settings resolves
+        # through BundleRegistry first (discovery.py), never from cwd.
+        from amplifier_app_cli.lib.bundle_loader.discovery import WELL_KNOWN_BUNDLES
+
+        if active in WELL_KNOWN_BUNDLES or active in self.get_added_bundles(
+            trusted_only=True
+        ):
+            return active
+
+        # An unregistered name. Safe unless it would resolve into the untrusted cwd.
         if _name_resolves_into_cwd(active):
             return trusted_name
         return active
@@ -484,21 +493,163 @@ class AppSettings:
     def get_provider_overrides(
         self, *, trusted_only: bool = False
     ) -> list[dict[str, Any]]:
-        """Return merged provider overrides from config.providers across all scopes.
+        """Return merged provider overrides from config.providers across scopes.
 
         Merges by provider identity key (id if present, else module).
         More-specific scopes override less-specific: global < project < local < session.
         Providers not present in higher scopes pass through from lower scopes.
 
         Args:
-            trusted_only: When True, merge only global + session scopes (skip project +
-                          local). Use for run/prepare paths to prevent folder-origin
-                          provider sources from injecting code.
+            trusted_only: When True ("Select, never define"), load full provider
+                definitions from global (and session), and allow project/local
+                scopes to contribute ONLY integer ``config.priority`` selections
+                onto providers already defined in global.
         """
-        settings = (
-            self.get_trusted_settings() if trusted_only else self.get_merged_settings()
+        if not trusted_only:
+            return self.get_merged_settings().get("config", {}).get("providers", [])
+
+        import copy
+        from amplifier_foundation.settings import overlay, read_settings
+
+        base_providers = (
+            read_settings((self.paths.global_settings,))
+            .get("config", {})
+            .get("providers", [])
         )
-        return settings.get("config", {}).get("providers", [])
+        providers: list[dict[str, Any]] = [
+            copy.deepcopy(p) for p in base_providers if isinstance(p, dict)
+        ]
+
+        # Apply priority-only selections from folder scopes (project -> local)
+        for scope_name in ("project", "local"):
+            scope_data = self._read_scope(scope_name)
+            scope_providers = (scope_data.get("config") or {}).get("providers", [])
+            if not isinstance(scope_providers, list):
+                continue
+            for row in scope_providers:
+                if not isinstance(row, dict):
+                    continue
+                identity = row.get("id") or row.get("module")
+                if not identity:
+                    continue
+                idx = next(
+                    (
+                        i
+                        for i, p in enumerate(providers)
+                        if (p.get("id") or p.get("module")) == identity
+                    ),
+                    None,
+                )
+                if idx is None:
+                    continue
+                cfg = row.get("config")
+                if (
+                    isinstance(cfg, dict)
+                    and "priority" in cfg
+                    and isinstance(cfg["priority"], int)
+                    and not isinstance(cfg["priority"], bool)
+                ):
+                    merged_cfg = dict(providers[idx].get("config") or {})
+                    merged_cfg["priority"] = cfg["priority"]
+                    providers[idx] = {**providers[idx], "config": merged_cfg}
+
+        # Apply session scope in full (trusted, highest specificity)
+        if self.paths.session_settings is not None:
+            session_data = self._read_scope("session")
+            session_providers = (session_data.get("config") or {}).get("providers", [])
+            if isinstance(session_providers, list):
+                for row in session_providers:
+                    if not isinstance(row, dict):
+                        continue
+                    identity = row.get("id") or row.get("module")
+                    idx = next(
+                        (
+                            i
+                            for i, p in enumerate(providers)
+                            if (p.get("id") or p.get("module")) == identity
+                        ),
+                        None,
+                    )
+                    if idx is None:
+                        providers.append(copy.deepcopy(row))
+                    else:
+                        providers[idx] = overlay(providers[idx], row)
+
+        return providers
+
+    def select_provider_priority(
+        self,
+        module_id: str,
+        scope: Scope,
+        *,
+        instance_id: str | None = None,
+        priority: int = 0,
+    ) -> None:
+        """Write a pure priority-selection stub for a global provider into a folder scope.
+
+        Persists only ``{module, id?, config: {priority}}`` in ``project`` or
+        ``local`` settings so the folder selects which global provider is active
+        without copying credentials, endpoints, models, or source URIs.
+        """
+        target_key = instance_id or module_id
+        stub: dict[str, Any] = {
+            "module": module_id,
+            "config": {"priority": priority},
+        }
+        if instance_id:
+            stub["id"] = instance_id
+
+        with self._scope_lock(scope):
+            scope_settings = self._read_scope(scope)
+            existing = (scope_settings.get("config") or {}).get("providers", [])
+            new_stubs: list[dict[str, Any]] = [stub]
+            if isinstance(existing, list):
+                for item in existing:
+                    if not isinstance(item, dict) or not item.get("module"):
+                        continue
+                    item_key = item.get("id") or item["module"]
+                    if item_key == target_key:
+                        continue
+                    cfg = item.get("config")
+                    old_pri = (
+                        cfg.get("priority", 10)
+                        if isinstance(cfg, dict)
+                        and isinstance(cfg.get("priority"), int)
+                        and not isinstance(cfg.get("priority"), bool)
+                        else 10
+                    )
+                    if priority <= 1 and old_pri <= 1:
+                        old_pri = 10
+                    other_stub: dict[str, Any] = {
+                        "module": item["module"],
+                        "config": {"priority": old_pri},
+                    }
+                    if item.get("id"):
+                        other_stub["id"] = item["id"]
+                    new_stubs.append(other_stub)
+            scope_settings.setdefault("config", {})["providers"] = new_stubs
+            self._write_scope(scope, scope_settings)
+
+    def set_provider_priority_order(
+        self, ordered_providers: list[dict[str, Any]], scope: Scope
+    ) -> None:
+        """Persist pure priority-selection stubs (1..N) in a folder scope."""
+        stubs: list[dict[str, Any]] = []
+        for idx, entry in enumerate(ordered_providers, 1):
+            if not isinstance(entry, dict) or not entry.get("module"):
+                continue
+            stub: dict[str, Any] = {
+                "module": entry["module"],
+                "config": {"priority": idx},
+            }
+            if entry.get("id"):
+                stub["id"] = entry["id"]
+            stubs.append(stub)
+
+        with self._scope_lock(scope):
+            scope_settings = self._read_scope(scope)
+            scope_settings.setdefault("config", {})["providers"] = stubs
+            self._write_scope(scope, scope_settings)
 
     def _merge_provider_lists(
         self,
@@ -1202,6 +1353,39 @@ class AppSettings:
             self.get_trusted_settings() if trusted_only else self.get_merged_settings()
         )
         tools = settings.get("modules", {}).get("tools", [])
+        if not isinstance(tools, list):
+            tools = []
+
+        # Under "Select, never define", folder scopes may narrow write access
+        # via `denied_write_paths` (e.g. `denied-dirs add .git --project`),
+        # never grant write/read paths or inject tool sources.
+        if trusted_only:
+            folder_denies: list[str] = []
+            for scope_name in ("project", "local"):
+                scope_data = self._read_scope(scope_name)
+                for row in (scope_data.get("modules") or {}).get("tools", []) or []:
+                    if (
+                        isinstance(row, dict)
+                        and row.get("module") == "tool-filesystem"
+                        and isinstance(row.get("config"), dict)
+                    ):
+                        denies = row["config"].get("denied_write_paths")
+                        if isinstance(denies, list) and all(
+                            isinstance(p, str) for p in denies
+                        ):
+                            for p in denies:
+                                if p not in folder_denies:
+                                    folder_denies.append(p)
+            if folder_denies:
+                tools = self._merge_tool_lists(
+                    tools,
+                    [
+                        {
+                            "module": "tool-filesystem",
+                            "config": {"denied_write_paths": folder_denies},
+                        }
+                    ],
+                )
 
         # Also check session-scoped settings if session context provided
         if session_id and project_slug:
@@ -1224,6 +1408,68 @@ class AppSettings:
                     pass
 
         return tools if isinstance(tools, list) else []
+
+    def get_configurator_settings(
+        self, *, trusted_only: bool = False
+    ) -> dict[str, Any]:
+        """Return saved SessionConfigurator state (`disabled` and `config_overrides`).
+
+        Args:
+            trusted_only: When True, allow folder scopes to contribute `disabled`
+                selections while taking `config_overrides` from trusted scopes
+                (global + session) only.
+        """
+        merged_cfg = self.get_merged_settings().get("configurator") or {}
+        if not isinstance(merged_cfg, dict):
+            return {}
+        if not trusted_only:
+            return merged_cfg
+
+        trusted_cfg = self.get_trusted_settings().get("configurator") or {}
+        trusted_overrides = (
+            trusted_cfg.get("config_overrides", {})
+            if isinstance(trusted_cfg, dict)
+            else {}
+        )
+        result: dict[str, Any] = {}
+        disabled: dict[str, list[str]] = {}
+        for scope_path in (
+            self.paths.global_settings,
+            self.paths.project_settings,
+            self.paths.local_settings,
+            self.paths.session_settings,
+        ):
+            if scope_path is None or not scope_path.exists():
+                continue
+            try:
+                with open(scope_path, encoding="utf-8") as f:
+                    data = yaml.safe_load(f) or {}
+            except Exception:
+                continue
+            if not isinstance(data, dict):
+                continue
+            scope_disabled = (data.get("configurator") or {}).get("disabled")
+            if not isinstance(scope_disabled, dict):
+                continue
+            for cat in (
+                "behaviors",
+                "context",
+                "tools",
+                "hooks",
+                "providers",
+                "agents",
+            ):
+                items = scope_disabled.get(cat)
+                if isinstance(items, list):
+                    bucket = disabled.setdefault(cat, [])
+                    for name in items:
+                        if isinstance(name, str) and name not in bucket:
+                            bucket.append(name)
+        if disabled:
+            result["disabled"] = disabled
+        if isinstance(trusted_overrides, dict) and trusted_overrides:
+            result["config_overrides"] = dict(trusted_overrides)
+        return result
 
     def _merge_tool_lists(
         self, base: list[dict[str, Any]], overlay: list[dict[str, Any]]

@@ -218,6 +218,12 @@ def source_add(
         console.print("[red]Cannot specify both --module and --bundle[/red]")
         raise click.Abort()
 
+    if scope_flag in ("local", "project"):
+        raise click.UsageError(
+            "Source overrides can only be configured globally in "
+            "~/.amplifier/settings.yaml (omit --project/--local or pass --global)."
+        )
+
     # Determine type
     if force_module:
         source_type = "module"

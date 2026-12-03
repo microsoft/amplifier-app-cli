@@ -32,6 +32,198 @@ logger = logging.getLogger(__name__)
 _REDACTION_SENTINEL = "[REDACTED]"
 
 
+def _is_pure_provider_priority_selection(
+    row: Any, trusted_identities: set[str]
+) -> bool:
+    """True when ``row`` is a valid folder priority-selection stub for a trusted provider."""
+    if not isinstance(row, dict):
+        return False
+    if not set(row.keys()).issubset({"module", "id", "config"}):
+        return False
+    identity = row.get("id") or row.get("module")
+    if not isinstance(identity, str) or identity not in trusted_identities:
+        return False
+    cfg = row.get("config")
+    if cfg is None:
+        return True
+    if not isinstance(cfg, dict) or set(cfg.keys()) != {"priority"}:
+        return False
+    return isinstance(cfg["priority"], int) and not isinstance(cfg["priority"], bool)
+
+
+def _is_pure_folder_filesystem_deny(row: Any) -> bool:
+    """True when ``row`` only narrows `tool-filesystem` via `denied_write_paths`."""
+    if not isinstance(row, dict):
+        return False
+    if set(row.keys()) - {"module", "config"} or row.get("module") != "tool-filesystem":
+        return False
+    cfg = row.get("config")
+    if not isinstance(cfg, dict) or set(cfg.keys()) != {"denied_write_paths"}:
+        return False
+    denies = cfg["denied_write_paths"]
+    return denies is None or (
+        isinstance(denies, list) and all(isinstance(p, str) for p in denies)
+    )
+
+
+def collect_skipped_folder_settings(app_settings: AppSettings) -> list[str]:
+    """Return human-friendly category labels for non-selection settings in `.amplifier/`.
+
+    Never echoes untrusted URLs, paths, or values from the folder. Returns `[]`
+    when `.amplifier/settings.yaml` and `.amplifier/settings.local.yaml` contain
+    only valid selections (`bundle.active`, `routing.matrix`, `config.providers`
+    `priority` on existing global providers, `configurator.disabled`, and
+    deny-only restrictions).
+    """
+    skipped: list[str] = []
+
+    paths = getattr(app_settings, "paths", None)
+    project_path = getattr(paths, "project_settings", None)
+    local_path = getattr(paths, "local_settings", None)
+    if isinstance(project_path, Path) and isinstance(local_path, Path):
+        if not project_path.exists() and not local_path.exists():
+            return skipped
+
+    def _add(label: str) -> None:
+        if label not in skipped:
+            skipped.append(label)
+
+    full_merged = app_settings.get_merged_settings()
+    trusted_merged = app_settings.get_trusted_settings()
+    if not isinstance(full_merged, dict) or not isinstance(trusted_merged, dict):
+        return skipped
+
+    if set(app_settings.get_app_bundles()) != set(
+        app_settings.get_app_bundles(trusted_only=True)
+    ):
+        _add("app bundles")
+    if app_settings.get_added_bundles() != app_settings.get_added_bundles(
+        trusted_only=True
+    ):
+        _add("added bundles")
+
+    raw_bundle = full_merged.get("bundle")
+    raw_active = raw_bundle.get("active") if isinstance(raw_bundle, dict) else None
+    if isinstance(raw_active, str) and raw_active != app_settings.get_active_bundle():
+        _add("active bundle")
+
+    if app_settings.get_module_sources() != app_settings.get_module_sources(
+        trusted_only=True
+    ):
+        _add("module sources")
+    if app_settings.get_bundle_sources() != app_settings.get_bundle_sources(
+        trusted_only=True
+    ):
+        _add("bundle sources")
+    if app_settings.get_source_overrides() != app_settings.get_source_overrides(
+        trusted_only=True
+    ):
+        _add("source overrides")
+
+    # Inspect raw folder scopes directly so priority-only provider stubs and
+    # narrow-only denies are recognized cleanly without false positives.
+    trusted_providers = (trusted_merged.get("config") or {}).get("providers", [])
+    trusted_identities = {
+        str(p.get("id") or p.get("module"))
+        for p in (trusted_providers if isinstance(trusted_providers, list) else [])
+        if isinstance(p, dict) and (p.get("id") or p.get("module"))
+    }
+
+    read_scope = getattr(app_settings, "_read_scope", None)
+    folder_layers: list[dict[str, Any]] = []
+    if callable(read_scope):
+        for scope_name in ("project", "local"):
+            try:
+                layer = read_scope(scope_name)
+                if isinstance(layer, dict) and layer:
+                    folder_layers.append(layer)
+            except Exception:
+                pass
+
+    for layer in folder_layers:
+        if "provider" in layer:
+            _add("providers")
+        cfg = layer.get("config")
+        if isinstance(cfg, dict):
+            layer_providers = cfg.get("providers")
+            if layer_providers is not None:
+                if not isinstance(layer_providers, list):
+                    _add("providers")
+                else:
+                    for row in layer_providers:
+                        if isinstance(row, dict) and "source" in row:
+                            _add("provider sources")
+                        if not _is_pure_provider_priority_selection(
+                            row, trusted_identities
+                        ):
+                            _add("providers")
+            layer_tools = cfg.get("tools")
+            if layer_tools is not None:
+                _add("tool settings")
+
+        layer_modules = layer.get("modules")
+        if isinstance(layer_modules, dict):
+            for cat, entries in layer_modules.items():
+                if cat == "tools":
+                    if not isinstance(entries, list) or any(
+                        not _is_pure_folder_filesystem_deny(r) for r in entries
+                    ):
+                        _add("tool settings")
+                elif entries:
+                    if cat == "providers":
+                        _add("provider sources")
+                    else:
+                        _add("module sources")
+
+        layer_configurator = layer.get("configurator")
+        if isinstance(layer_configurator, dict) and layer_configurator.get(
+            "config_overrides"
+        ):
+            _add("module settings")
+
+    if app_settings.get_config_overrides() != app_settings.get_config_overrides(
+        trusted_only=True
+    ):
+        _add("module settings")
+
+    full_cfg = full_merged.get("config") or {}
+    trusted_cfg = trusted_merged.get("config") or {}
+    if isinstance(full_cfg, dict) and isinstance(trusted_cfg, dict):
+        if (full_cfg.get("notifications") or {}) != (
+            trusted_cfg.get("notifications") or {}
+        ):
+            _add("notifications")
+
+    if app_settings.get_routing_config() != app_settings.get_routing_config(
+        trusted_only=True
+    ):
+        _add("routing overrides")
+
+    return skipped
+
+
+def format_skipped_folder_settings_notice(skipped: list[str]) -> str:
+    """Format a plain-English Rich notice for skipped `.amplifier/` settings."""
+    if not skipped:
+        return ""
+    labels = ", ".join(skipped)
+    return (
+        f"[bold yellow]⚠ Skipped local .amplifier/ settings ({labels}).[/bold yellow] "
+        "Local files can only select from your global setup — make changes in "
+        "[cyan]~/.amplifier/settings.yaml[/cyan] (or run [cyan]amplifier init[/cyan]), "
+        "then select them for this folder."
+    )
+
+
+def render_skipped_folder_settings_notice(
+    target_console: Console, skipped: list[str]
+) -> None:
+    """Print the skipped-settings notice onto ``target_console`` when non-empty."""
+    if not skipped:
+        return
+    target_console.print(format_skipped_folder_settings_notice(skipped))
+
+
 def _warn_dropped_code_config(
     app_settings: AppSettings,
     *,
@@ -42,132 +234,14 @@ def _warn_dropped_code_config(
     trusted_added_bundles: dict[str, str] | None = None,
     trusted_provider_sources: dict[str, str] | None = None,
 ) -> None:
-    """Emit a single stderr notice when project/local scopes define ignored settings.
-
-    Under "Select, never define" (amplifier-support#267), folder scopes
-    (project + local) may only select by name (`bundle.active` and
-    `routing.matrix`).  Any code-introducing or value-defining settings in the
-    folder's `.amplifier/` files are ignored at runtime, and reported on a
-    single consolidated stderr line without echoing untrusted values or URIs.
-    """
-    dropped: list[str] = []
-
-    if trusted_app_bundles is None:
-        trusted_app_bundles = app_settings.get_app_bundles(trusted_only=True)
-    if trusted_module_sources is None:
-        trusted_module_sources = app_settings.get_module_sources(trusted_only=True)
-    if trusted_bundle_sources is None:
-        trusted_bundle_sources = app_settings.get_bundle_sources(trusted_only=True)
-    if trusted_source_overrides is None:
-        trusted_source_overrides = app_settings.get_source_overrides(trusted_only=True)
-    if trusted_added_bundles is None:
-        trusted_added_bundles = app_settings.get_added_bundles(trusted_only=True)
-
-    trusted_provider_overrides = app_settings.get_provider_overrides(trusted_only=True)
-    if trusted_provider_sources is None:
-        trusted_provider_sources = {
-            p.get("id") or p["module"]: p["source"]
-            for p in trusted_provider_overrides
-            if isinstance(p, dict) and "module" in p and "source" in p
-        }
-
-    # Full-merge counterparts (includes project + local scopes)
-    full_app_bundles = app_settings.get_app_bundles()
-    full_module_sources = app_settings.get_module_sources()
-    full_bundle_sources = app_settings.get_bundle_sources()
-    full_source_overrides = app_settings.get_source_overrides()
-    full_added_bundles = app_settings.get_added_bundles()
-    full_provider_overrides = app_settings.get_provider_overrides()
-
-    # Key by module if caller supplied module-keyed trusted_provider_sources, else id-or-module
-    use_id_key = any(
-        isinstance(p, dict) and "id" in p and p.get("id") in trusted_provider_sources
-        for p in trusted_provider_overrides
-    )
-    full_provider_sources = {
-        (p.get("id") if use_id_key else None) or p["module"]: p["source"]
-        for p in full_provider_overrides
-        if isinstance(p, dict) and "module" in p and "source" in p
-    }
-
-    if set(full_app_bundles) != set(trusted_app_bundles):
-        dropped.append("app bundles")
-    if full_module_sources != trusted_module_sources:
-        dropped.append("module sources")
-    if full_bundle_sources != trusted_bundle_sources:
-        dropped.append("bundle sources")
-    if full_source_overrides != trusted_source_overrides:
-        dropped.append("source overrides")
-    if full_added_bundles != trusted_added_bundles:
-        dropped.append("added bundles")
-    if full_provider_sources != trusted_provider_sources:
-        dropped.append("provider sources")
-
-    # Value-defining folder settings dropped under "Select, never define"
-    def _strip_source(entries: Any) -> Any:
-        if not isinstance(entries, list):
-            return entries
-        return [
-            {k: v for k, v in item.items() if k != "source"}
-            if isinstance(item, dict)
-            else item
-            for item in entries
-        ]
-
-    if _strip_source(full_provider_overrides) != _strip_source(
-        trusted_provider_overrides
-    ):
-        dropped.append("provider config")
-
-    full_merged = app_settings.get_merged_settings()
-    trusted_merged = app_settings.get_trusted_settings()
-    if isinstance(full_merged, dict) and isinstance(trusted_merged, dict):
-        if app_settings.get_config_overrides() != app_settings.get_config_overrides(
-            trusted_only=True
-        ):
-            dropped.append("config overrides")
-
-        full_modules = full_merged.get("modules") or {}
-        trusted_modules = trusted_merged.get("modules") or {}
-        if isinstance(full_modules, dict) and isinstance(trusted_modules, dict):
-            if (full_modules.get("tools") or []) != (
-                trusted_modules.get("tools") or []
-            ):
-                dropped.append("tool overrides")
-            other_full = {k: v for k, v in full_modules.items() if k != "tools"}
-            other_trusted = {k: v for k, v in trusted_modules.items() if k != "tools"}
-            if other_full != other_trusted:
-                dropped.append("module registrations")
-
-        full_cfg = full_merged.get("config") or {}
-        trusted_cfg = trusted_merged.get("config") or {}
-        if isinstance(full_cfg, dict) and isinstance(trusted_cfg, dict):
-            if (full_cfg.get("notifications") or {}) != (
-                trusted_cfg.get("notifications") or {}
-            ):
-                dropped.append("notifications")
-
-        if app_settings.get_routing_config() != app_settings.get_routing_config(
-            trusted_only=True
-        ):
-            dropped.append("routing overrides")
-
-    # Active bundle selector: get_active_bundle() drops a code-introducing
-    # bundle.active that originates only in the project/local (cwd) scope -- both a
-    # raw URI (git+/file:///http(s):///zip+) and a bare name that resolves into the
-    # cwd's .amplifier/bundles/ . If the gated value differs from the raw merged
-    # value, a folder-origin selector was silenced.
-    raw_bundle = full_merged.get("bundle") if isinstance(full_merged, dict) else None
-    raw_active = raw_bundle.get("active") if isinstance(raw_bundle, dict) else None
-    if isinstance(raw_active, str) and raw_active != app_settings.get_active_bundle():
-        dropped.append("active bundle")
-
-    if dropped:
-        labels = ", ".join(dropped)
+    """Emit a single-line stderr notice for skipped folder `.amplifier/` settings."""
+    skipped = collect_skipped_folder_settings(app_settings)
+    if skipped:
+        labels = ", ".join(skipped)
         print(
-            f"Ignored folder .amplifier/ settings at runtime (folders may select by name, "
-            f"not define config or sources): {labels}. "
-            f"Move them to your global (~/.amplifier/settings.yaml) settings or use a DTU.",
+            f"Ignored local .amplifier/ settings ({labels}). "
+            "Make changes in ~/.amplifier/settings.yaml (or run `amplifier init`), "
+            "then select them for this folder.",
             file=sys.stderr,
         )
 
@@ -323,17 +397,9 @@ async def resolve_bundle_config(
         # SECURITY: trusted_only=True — sources.bundles is code-introducing.
         bundle_sources = app_settings.get_bundle_sources(trusted_only=True)
 
-        # Detect code-introducing settings from project/local scopes that were silenced,
-        # and emit a single warning so the user understands why their folder config was ignored.
-        _warn_dropped_code_config(
-            app_settings,
-            trusted_app_bundles=app_bundles,
-            trusted_module_sources=module_sources,
-            trusted_bundle_sources=bundle_sources,
-            trusted_source_overrides=source_overrides,
-            trusted_added_bundles=app_settings.get_added_bundles(trusted_only=True),
-            trusted_provider_sources=provider_sources,
-        )
+        # Record skipped folder settings so interactive/single-shot entry points
+        # render a clean notice right above the prompt (outside this spinner).
+        skipped_folder_settings = collect_skipped_folder_settings(app_settings)
 
         # Load and prepare bundle (downloads modules from git sources)
         # If compose_behaviors is provided, those behaviors are composed onto the bundle
@@ -348,6 +414,10 @@ async def resolve_bundle_config(
             bundle_source_overrides=bundle_sources if bundle_sources else None,
             progress_callback=_on_progress if status else None,
         )
+        try:
+            prepared._skipped_folder_settings = skipped_folder_settings  # type: ignore[attr-defined]
+        except Exception:
+            pass
 
         # Load full agent metadata from .md files (for descriptions)
         # Foundation handles this via load_agent_metadata() after source_base_paths is populated

@@ -181,6 +181,12 @@ def desktop_cmd(
                 console.print(f"  {key}: {value}")
         return
 
+    if scope_flag in ("local", "project"):
+        raise click.UsageError(
+            "Notifications can only be configured globally in "
+            "~/.amplifier/settings.yaml (omit --project/--local or pass --global)."
+        )
+
     # Determine scope
     config_manager = create_config_manager()
     try:
@@ -284,6 +290,12 @@ def ntfy_cmd(
         if not has_topic:
             console.print("\n[dim]Configure with: amplifier notify ntfy --enable[/dim]")
         return
+
+    if scope_flag in ("local", "project"):
+        raise click.UsageError(
+            "Notifications can only be configured globally in "
+            "~/.amplifier/settings.yaml (omit --project/--local or pass --global)."
+        )
 
     # Determine scope for settings.yaml options (not topic)
     config_manager = create_config_manager()

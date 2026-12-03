@@ -192,14 +192,64 @@ class ProviderManager:
 
         # Build provider config entry with high priority (lower = higher priority)
         # Priority 1 ensures explicitly configured provider wins over defaults (100)
-        config_with_priority = {**config, "priority": 1}
-        provider_entry = {"module": provider_id, "config": config_with_priority}
+        if scope == "global":
+            config_with_priority = {**config, "priority": 1}
+            provider_entry = {"module": provider_id, "config": config_with_priority}
+            if provider_source:
+                provider_entry["source"] = provider_source
+            self._settings.set_provider_override(provider_entry, scope)
+        else:
+            # "Define in global, select in project/local":
+            # Save the full provider definition in global without displacing an
+            # existing global default, then write a priority-selection stub to scope.
+            global_providers = self._settings.get_scope_provider_overrides("global")
+            existing_global = next(
+                (
+                    p
+                    for p in global_providers
+                    if isinstance(p, dict)
+                    and p.get("module") == provider_id
+                    and not p.get("id")
+                ),
+                None,
+            )
+            if not global_providers:
+                global_priority = 1
+            elif existing_global is not None and isinstance(
+                existing_global.get("config"), dict
+            ):
+                global_priority = existing_global["config"].get("priority", 1)
+            else:
+                max_pri = max(
+                    (
+                        p.get("config", {}).get("priority", 1)
+                        for p in global_providers
+                        if isinstance(p, dict) and isinstance(p.get("config"), dict)
+                    ),
+                    default=0,
+                )
+                global_priority = max_pri + 1
 
-        if provider_source:
-            provider_entry["source"] = provider_source
+            provider_entry = {
+                "module": provider_id,
+                "config": {**config, "priority": global_priority},
+            }
+            if provider_source:
+                provider_entry["source"] = provider_source
 
-        # Update config at scope
-        self._settings.set_provider_override(provider_entry, scope)
+            with self._settings._scope_lock("global"):
+                global_settings = self._settings._read_scope("global")
+                current_list = [
+                    p
+                    for p in (global_settings.get("config") or {}).get("providers", [])
+                    if isinstance(p, dict)
+                    and not (p.get("module") == provider_id and not p.get("id"))
+                ]
+                current_list.append(provider_entry)
+                global_settings.setdefault("config", {})["providers"] = current_list
+                self._settings._write_scope("global", global_settings)
+
+            self._settings.select_provider_priority(provider_id, scope, priority=0)
 
         logger.info(f"Configured {provider_id} at {scope} scope")
 
@@ -216,7 +266,8 @@ class ProviderManager:
         """Get currently active provider from settings.
 
         Args:
-            trusted_only: When True, inspect only trusted scopes (global + session).
+            trusted_only: When True, inspect trusted scopes plus folder priority
+                selections.
 
         Returns:
             ProviderInfo with provider details and source, or None
@@ -224,7 +275,14 @@ class ProviderManager:
         providers = self._settings.get_provider_overrides(trusted_only=trusted_only)
 
         if providers:
-            provider = providers[0]  # First provider
+            provider = min(
+                providers,
+                key=lambda p: (
+                    p.get("config", {}).get("priority", 100)
+                    if isinstance(p.get("config"), dict)
+                    else 100
+                ),
+            )
 
             # Determine source (which scope provided it)
             source = self._determine_provider_source(provider)
@@ -542,23 +600,26 @@ class ProviderManager:
         return ResetResult(scope=scope, removed=False)
 
     def _determine_provider_source(self, provider: dict) -> str:
-        """Determine which scope provided this provider config."""
-
-        module_id = provider["module"]
+        """Determine which scope provided or selected this provider."""
+        target_key = provider.get("id") or provider["module"]
 
         # Check local first (highest priority)
         local_providers = self._settings.get_scope_provider_overrides("local")
-        if any(p.get("module") == module_id for p in local_providers):
+        if any(
+            (p.get("id") or p.get("module")) == target_key for p in local_providers
+        ):
             return "local"
 
         # Check project
         project_providers = self._settings.get_scope_provider_overrides("project")
-        if any(p.get("module") == module_id for p in project_providers):
+        if any(
+            (p.get("id") or p.get("module")) == target_key for p in project_providers
+        ):
             return "project"
 
         # Check user
         user_providers = self._settings.get_scope_provider_overrides("global")
-        if any(p.get("module") == module_id for p in user_providers):
+        if any((p.get("id") or p.get("module")) == target_key for p in user_providers):
             return "global"
 
         return "bundle"  # Must be from bundle

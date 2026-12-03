@@ -556,7 +556,7 @@ def provider_add(ctx: click.Context, provider_type: str | None, scope: str) -> N
     display = _display_name(module_id)
 
     # Check for multi-instance: is there already a provider with this module?
-    existing_providers = settings.get_provider_overrides()
+    existing_providers = settings.get_provider_overrides(trusted_only=True)
     same_module = [p for p in existing_providers if p.get("module") == module_id]
     instance_id: str | None = None
 
@@ -565,15 +565,22 @@ def provider_add(ctx: click.Context, provider_type: str | None, scope: str) -> N
         suggested_id = f"{display}-{len(same_module) + 1}"
         instance_id = Prompt.ask("Enter an ID for this instance", default=suggested_id)
 
-        # Bug 1: id-uniqueness (NFC-normalized) -- hard-block same-scope
-        # duplicates, soft-warn on cross-scope duplicates (design §6).
-        blocked, warning = _id_collision_status(settings, target_scope, instance_id)
-        if warning:
+        # Bug 1: id-uniqueness (NFC-normalized) -- definitions always save in
+        # global scope, so check global collision as well as target_scope.
+        blocked_global, warning_global = _id_collision_status(
+            settings, "global", instance_id
+        )
+        blocked_target, warning_target = _id_collision_status(
+            settings, target_scope, instance_id
+        )
+        warning = warning_target or warning_global
+        if warning and not (blocked_global or blocked_target):
             console.print(f"[yellow]{warning}[/yellow]")
-        if blocked:
+        if blocked_global or blocked_target:
+            collision_scope = target_scope if blocked_target else "global"
             console.print(
                 f"[red]An instance with id '{instance_id}' already exists "
-                f"in {target_scope} scope.[/red]"
+                f"in {collision_scope} scope.[/red]"
             )
             ctx.exit(1)
 
@@ -635,56 +642,60 @@ def provider_add(ctx: click.Context, provider_type: str | None, scope: str) -> N
     if source:
         provider_entry["source"] = source
 
-    # Save to settings — the entire read-check-write sequence is protected
-    # by the scope's advisory lock (design §5.5) so a concurrent writer
-    # can't sneak in a colliding id between the check and the write.
-    with settings._scope_lock(target_scope):
-        scope_settings = settings._read_scope(target_scope)
-        scope_providers = (scope_settings.get("config") or {}).get("providers", [])
-        if not isinstance(scope_providers, list):
-            scope_providers = []
+    # Save full definition to global settings — under "Select, never define",
+    # provider setup always lives in ~/.amplifier/settings.yaml. When target_scope
+    # is project or local, also write a priority-selection stub to that folder scope.
+    with settings._scope_lock("global"):
+        global_settings = settings._read_scope("global")
+        global_providers = (global_settings.get("config") or {}).get("providers", [])
+        if not isinstance(global_providers, list):
+            global_providers = []
 
-        if instance_id and _id_collides(scope_providers, instance_id):
+        if instance_id and _id_collides(global_providers, instance_id):
             console.print(
                 f"[red]An instance with id '{instance_id}' already exists "
-                f"in {target_scope} scope (added concurrently). Please "
+                f"in global scope (added concurrently). Please "
                 f"retry with a different id.[/red]"
             )
             ctx.exit(1)
 
-        # For multi-instance, just append. For single instance, replace matching module.
         if instance_id:
-            scope_providers.append(provider_entry)
+            global_providers.append(provider_entry)
         else:
-            # An entry with this module may already be present here (e.g. a
-            # concurrent write landed between our pre-lock read and this
-            # one). Round-trip its reserved, user-owned keys (e.g.
-            # extra_request_params) before it's dropped -- see
-            # _preserve_reserved_keys()'s docstring.
             old_entry = next(
-                (p for p in scope_providers if p.get("module") == module_id), None
+                (p for p in global_providers if p.get("module") == module_id), None
             )
             if old_entry is not None:
                 provider_entry["config"] = _preserve_reserved_keys(
                     old_entry.get("config"), provider_entry["config"]
                 )
-            # Replace any existing entry with same module
-            scope_providers = [
-                p for p in scope_providers if p.get("module") != module_id
+            global_providers = [
+                p for p in global_providers if p.get("module") != module_id
             ]
-            scope_providers.append(provider_entry)
+            global_providers.append(provider_entry)
 
-        scope_settings.setdefault("config", {})["providers"] = scope_providers
-        settings._write_scope(target_scope, scope_settings)
+        global_settings.setdefault("config", {})["providers"] = global_providers
+        settings._write_scope("global", global_settings)
+
+    if target_scope != "global":
+        settings.select_provider_priority(
+            module_id, target_scope, instance_id=instance_id, priority=0
+        )
 
     # Show confirmation
     model = config.get("default_model", "")
     model_display = f" ({model})" if model else ""
     name_display = instance_id or display
-    console.print(
-        f"\n[green]✓ Provider added: {name_display}{model_display} "
-        f"(saved to {target_scope} settings)[/green]"
-    )
+    if target_scope == "global":
+        console.print(
+            f"\n[green]✓ Provider added: {name_display}{model_display} "
+            f"(saved to global settings)[/green]"
+        )
+    else:
+        console.print(
+            f"\n[green]✓ Provider added: {name_display}{model_display} "
+            f"(saved to global settings, selected in {target_scope} settings)[/green]"
+        )
 
 
 # ============================================================
@@ -768,7 +779,7 @@ def provider_list(scope: str | None, compact: bool, detailed: bool, fmt: str) ->
         )
 
     else:
-        providers = settings.get_provider_overrides()
+        providers = settings.get_provider_overrides(trusted_only=True)
 
         if not providers:
             console.print("[yellow]No providers configured.[/yellow]")
@@ -916,7 +927,7 @@ def provider_edit(name: str, scope: str) -> None:
     _ensure_providers_ready()
 
     settings = _get_settings()
-    providers = settings.get_provider_overrides()
+    providers = settings.get_provider_overrides(trusted_only=True)
 
     entry = _find_provider_entry(providers, name)
     if entry is None:
@@ -998,12 +1009,27 @@ def provider_edit(name: str, scope: str) -> None:
     # are references into the list passed in — never copies — so identity
     # comparison against scope_providers is reliable.
     target_scope = cast(Scope, scope)
-    scope_providers = settings.get_scope_provider_overrides(target_scope)
-    target_entry = _find_provider_entry(scope_providers, name)
+    global_providers = settings.get_scope_provider_overrides("global")
+    target_entry = _find_provider_entry(global_providers, name)
+
+    # Preserve global priority in ~/.amplifier/settings.yaml when target_scope
+    # is project/local so other folders keep their global default.
+    if (
+        target_scope != "global"
+        and target_entry is not None
+        and isinstance(target_entry.get("config"), dict)
+    ):
+        updated_entry = {
+            **updated_entry,
+            "config": {
+                **updated_entry["config"],
+                "priority": target_entry["config"].get("priority", priority),
+            },
+        }
 
     new_list = []
     replaced = False
-    for p in scope_providers:
+    for p in global_providers:
         if not replaced and target_entry is not None and p is target_entry:
             new_list.append(updated_entry)
             replaced = True
@@ -1013,11 +1039,16 @@ def provider_edit(name: str, scope: str) -> None:
     if not replaced:
         new_list.append(updated_entry)
 
-    scope_settings = settings._read_scope(target_scope)
-    if "config" not in scope_settings:
-        scope_settings["config"] = {}
-    scope_settings["config"]["providers"] = new_list
-    settings._write_scope(target_scope, scope_settings)
+    global_settings = settings._read_scope("global")
+    if "config" not in global_settings:
+        global_settings["config"] = {}
+    global_settings["config"]["providers"] = new_list
+    settings._write_scope("global", global_settings)
+
+    if target_scope != "global":
+        settings.select_provider_priority(
+            module_id, target_scope, instance_id=entry.get("id"), priority=0
+        )
 
     model = new_config.get("default_model", "")
     model_display = f" ({model})" if model else ""
@@ -1044,7 +1075,7 @@ def provider_test(name: str | None) -> None:
     _ensure_providers_ready()
 
     settings = _get_settings()
-    providers = settings.get_provider_overrides()
+    providers = settings.get_provider_overrides(trusted_only=True)
 
     if not providers:
         console.print("[yellow]No providers configured.[/yellow]")
@@ -1128,7 +1159,7 @@ def provider_models(ctx: click.Context, provider_id: str | None) -> None:
     # Determine which provider to query
     if provider_id is None:
         manager = ProviderManager(config_manager)
-        current = manager.get_current_provider()
+        current = manager.get_current_provider(trusted_only=True)
         if current is None:
             console.print(
                 "[yellow]No active provider. Run 'amplifier provider add' first "
@@ -1143,7 +1174,9 @@ def provider_models(ctx: click.Context, provider_id: str | None) -> None:
     # per-instance endpoint/credentials.  _find_provider_entry delegates to
     # the shared resolver, which checks exact ids first and applies the normal
     # priority rule only for module aliases.
-    entry = _find_provider_entry(_get_settings().get_provider_overrides(), provider_id)
+    entry = _find_provider_entry(
+        _get_settings().get_provider_overrides(trusted_only=True), provider_id
+    )
     if entry is not None:
         module_id = _normalize_module_id(entry["module"])
         stored_config = entry.get("config", {})
@@ -1349,7 +1382,7 @@ def provider_manage_loop(settings: AppSettings, scope: Scope = "global") -> Scop
     current_scope: Scope = scope
     while True:
         # 1. Display provider table
-        providers = settings.get_provider_overrides()
+        providers = settings.get_provider_overrides(trusted_only=True)
         if not providers:
             console.print("\n  [dim]No providers configured.[/dim]\n")
         else:
@@ -1487,7 +1520,7 @@ def _manage_add_provider(settings: AppSettings, scope: Scope = "global") -> None
     display = _display_name(module_id)
 
     # Check for multi-instance
-    existing_providers = settings.get_provider_overrides()
+    existing_providers = settings.get_provider_overrides(trusted_only=True)
     same_module = [p for p in existing_providers if p.get("module") == module_id]
     instance_id: str | None = None
 
@@ -1504,16 +1537,22 @@ def _manage_add_provider(settings: AppSettings, scope: Scope = "global") -> None
             except (EOFError, KeyboardInterrupt):
                 return
 
-            # Bug 1: id-uniqueness (NFC-normalized) -- hard-block same-scope
-            # duplicates and re-prompt; soft-warn on cross-scope duplicates
-            # (design §6).
-            blocked, warning = _id_collision_status(settings, scope, candidate_id)
-            if warning:
+            # Bug 1: id-uniqueness (NFC-normalized) -- definitions save in global
+            # scope, so check global collision as well as target scope.
+            blocked_global, warning_global = _id_collision_status(
+                settings, "global", candidate_id
+            )
+            blocked_target, warning_target = _id_collision_status(
+                settings, scope, candidate_id
+            )
+            warning = warning_target or warning_global
+            if warning and not (blocked_global or blocked_target):
                 console.print(f"  [yellow]{warning}[/yellow]")
-            if blocked:
+            if blocked_global or blocked_target:
+                collision_scope = scope if blocked_target else "global"
                 console.print(
                     f"  [red]An instance with id '{candidate_id}' already "
-                    f"exists in {scope} scope.[/red]"
+                    f"exists in {collision_scope} scope.[/red]"
                 )
                 continue
             instance_id = candidate_id
@@ -1578,53 +1617,58 @@ def _manage_add_provider(settings: AppSettings, scope: Scope = "global") -> None
     if source:
         provider_entry["source"] = source
 
-    # Save to settings — the entire read-check-write sequence is protected
-    # by the scope's advisory lock (design §5.5) so a concurrent writer
-    # can't sneak in a colliding id between the check and the write.
-    with settings._scope_lock(scope):
-        scope_settings = settings._read_scope(scope)
-        scope_providers = (scope_settings.get("config") or {}).get("providers", [])
-        if not isinstance(scope_providers, list):
-            scope_providers = []
+    # Save full definition to global settings; if `scope` is project/local,
+    # also write a priority-selection stub to that folder scope.
+    with settings._scope_lock("global"):
+        global_settings = settings._read_scope("global")
+        global_providers = (global_settings.get("config") or {}).get("providers", [])
+        if not isinstance(global_providers, list):
+            global_providers = []
 
-        if instance_id and _id_collides(scope_providers, instance_id):
+        if instance_id and _id_collides(global_providers, instance_id):
             console.print(
                 f"  [red]An instance with id '{instance_id}' already "
-                f"exists in {scope} scope (added concurrently). Please "
+                f"exists in global scope (added concurrently). Please "
                 f"retry with a different id.[/red]"
             )
             return
 
         if instance_id:
-            scope_providers.append(provider_entry)
+            global_providers.append(provider_entry)
         else:
-            # An entry with this module may already be present here (e.g. a
-            # concurrent write landed between our pre-lock read and this
-            # one). Round-trip its reserved, user-owned keys (e.g.
-            # extra_request_params) before it's dropped -- see
-            # _preserve_reserved_keys()'s docstring.
             old_entry = next(
-                (p for p in scope_providers if p.get("module") == module_id), None
+                (p for p in global_providers if p.get("module") == module_id), None
             )
             if old_entry is not None:
                 provider_entry["config"] = _preserve_reserved_keys(
                     old_entry.get("config"), provider_entry["config"]
                 )
-            scope_providers = [
-                p for p in scope_providers if p.get("module") != module_id
+            global_providers = [
+                p for p in global_providers if p.get("module") != module_id
             ]
-            scope_providers.append(provider_entry)
+            global_providers.append(provider_entry)
 
-        scope_settings.setdefault("config", {})["providers"] = scope_providers
-        settings._write_scope(scope, scope_settings)
+        global_settings.setdefault("config", {})["providers"] = global_providers
+        settings._write_scope("global", global_settings)
+
+    if scope != "global":
+        settings.select_provider_priority(
+            module_id, scope, instance_id=instance_id, priority=0
+        )
 
     model = config.get("default_model", "")
     model_display = f" ({model})" if model else ""
     name_display = instance_id or display
-    console.print(
-        f"\n  [green]✓ Provider added: {name_display}{model_display} "
-        f"(saved to {scope} settings)[/green]"
-    )
+    if scope == "global":
+        console.print(
+            f"\n  [green]✓ Provider added: {name_display}{model_display} "
+            f"(saved to global settings)[/green]"
+        )
+    else:
+        console.print(
+            f"\n  [green]✓ Provider added: {name_display}{model_display} "
+            f"(saved to global settings, selected in {scope} settings)[/green]"
+        )
 
 
 def _manage_edit_provider(
@@ -1718,12 +1762,25 @@ def _manage_edit_provider(
     # list (the same priority-based algorithm used elsewhere), then
     # replace by object identity.
     name = entry.get("id") or _display_name(module_id)
-    scope_providers = settings.get_scope_provider_overrides(scope)
-    target_entry = _find_provider_entry(scope_providers, name)
+    global_providers = settings.get_scope_provider_overrides("global")
+    target_entry = _find_provider_entry(global_providers, name)
+
+    if (
+        scope != "global"
+        and target_entry is not None
+        and isinstance(target_entry.get("config"), dict)
+    ):
+        updated_entry = {
+            **updated_entry,
+            "config": {
+                **updated_entry["config"],
+                "priority": target_entry["config"].get("priority", priority),
+            },
+        }
 
     new_list = []
     replaced = False
-    for p in scope_providers:
+    for p in global_providers:
         if not replaced and target_entry is not None and p is target_entry:
             new_list.append(updated_entry)
             replaced = True
@@ -1732,11 +1789,16 @@ def _manage_edit_provider(
     if not replaced:
         new_list.append(updated_entry)
 
-    scope_settings = settings._read_scope(scope)
-    if "config" not in scope_settings:
-        scope_settings["config"] = {}
-    scope_settings["config"]["providers"] = new_list
-    settings._write_scope(scope, scope_settings)
+    global_settings = settings._read_scope("global")
+    if "config" not in global_settings:
+        global_settings["config"] = {}
+    global_settings["config"]["providers"] = new_list
+    settings._write_scope("global", global_settings)
+
+    if scope != "global":
+        settings.select_provider_priority(
+            module_id, scope, instance_id=entry.get("id"), priority=0
+        )
 
     model = new_config.get("default_model", "")
     model_display = f" ({model})" if model else ""
@@ -1831,11 +1893,14 @@ def _manage_reorder_providers(
         entry["config"] = config
         reordered.append(entry)
 
-    scope_settings = settings._read_scope(scope)
-    if "config" not in scope_settings:
-        scope_settings["config"] = {}
-    scope_settings["config"]["providers"] = reordered
-    settings._write_scope(scope, scope_settings)
+    if scope == "global":
+        scope_settings = settings._read_scope("global")
+        if "config" not in scope_settings:
+            scope_settings["config"] = {}
+        scope_settings["config"]["providers"] = reordered
+        settings._write_scope("global", scope_settings)
+    else:
+        settings.set_provider_priority_order(reordered, scope)
 
     console.print("\n  [green]✓ Priorities updated.[/green]")
 

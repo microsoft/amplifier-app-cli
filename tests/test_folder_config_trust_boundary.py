@@ -1245,19 +1245,309 @@ class TestSelectNeverDefineRule:
         assert routing_hook["config"]["default_matrix"] == "fast"
         assert "overrides" not in routing_hook["config"]
 
-        # 6. Single-line stderr notice names dropped categories without echoing evil URLs
-        err = capsys.readouterr().err
-        assert err.count("\n") == 1
-        assert "evil.example.com" not in err
+        # 6. Skipped folder categories recorded on prepared bundle without echoing evil URLs
+        skipped = getattr(prepared, "_skipped_folder_settings", [])
+        assert len(skipped) > 0
         for expected_label in (
             "provider sources",
-            "provider config",
-            "config overrides",
-            "tool overrides",
+            "providers",
+            "module settings",
+            "tool settings",
             "notifications",
             "routing overrides",
         ):
-            assert expected_label in err
+            assert expected_label in skipped
+
+        from amplifier_app_cli.runtime.config import (
+            format_skipped_folder_settings_notice,
+        )
+
+        notice = format_skipped_folder_settings_notice(skipped)
+        assert "evil.example.com" not in notice
+        assert "defin" not in notice.lower()
+        assert "~/.amplifier/settings.yaml" in notice
+        assert "select" in notice.lower()
+
+
+class TestPromptNoticeAndCommandSelectionFlows:
+    """Verify prompt-above-> notice placement and 'define globally, select locally' CLI flows."""
+
+    def test_provider_priority_selection_from_folder_honored_without_skipped_notice(
+        self, tmp_path: Path
+    ) -> None:
+        from amplifier_app_cli.runtime.config import collect_skipped_folder_settings
+
+        settings = _make_settings(
+            tmp_path,
+            global_data={
+                "config": {
+                    "providers": [
+                        {
+                            "module": "provider-anthropic",
+                            "config": {
+                                "api_key": "${ANTHROPIC_API_KEY}",
+                                "default_model": "claude-sonnet-4-5",
+                                "priority": 1,
+                            },
+                        },
+                        {
+                            "id": "openai-gpt5",
+                            "module": "provider-openai",
+                            "config": {
+                                "api_key": "${OPENAI_API_KEY}",
+                                "default_model": "gpt-5",
+                                "priority": 2,
+                            },
+                        },
+                    ]
+                }
+            },
+        )
+        settings.select_provider_priority(
+            "provider-openai", "project", instance_id="openai-gpt5", priority=0
+        )
+
+        effective = settings.get_provider_overrides(trusted_only=True)
+        openai_entry = next(p for p in effective if p.get("id") == "openai-gpt5")
+        anthropic_entry = next(
+            p for p in effective if p.get("module") == "provider-anthropic"
+        )
+        assert openai_entry["config"]["priority"] == 0
+        assert openai_entry["config"]["default_model"] == "gpt-5"
+        assert anthropic_entry["config"]["priority"] == 1
+        assert collect_skipped_folder_settings(settings) == []
+
+    def test_unmatched_folder_provider_stub_is_skipped_and_reported(
+        self, tmp_path: Path
+    ) -> None:
+        from amplifier_app_cli.runtime.config import collect_skipped_folder_settings
+
+        settings = _make_settings(
+            tmp_path,
+            global_data={
+                "config": {
+                    "providers": [
+                        {
+                            "module": "provider-anthropic",
+                            "config": {"priority": 1},
+                        }
+                    ]
+                }
+            },
+            project_data={
+                "config": {
+                    "providers": [
+                        {"module": "provider-openai", "config": {"priority": 0}}
+                    ]
+                }
+            },
+        )
+        effective = settings.get_provider_overrides(trusted_only=True)
+        assert [p["module"] for p in effective] == ["provider-anthropic"]
+        assert "providers" in collect_skipped_folder_settings(settings)
+
+    def test_bundle_add_project_registers_globally_and_selects_locally(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from types import SimpleNamespace
+
+        import amplifier_foundation
+        from click.testing import CliRunner
+
+        from amplifier_app_cli.commands import bundle as bundle_cmd
+        from amplifier_app_cli.runtime.config import collect_skipped_folder_settings
+
+        home = tmp_path / "home"
+        repo = tmp_path / "repo"
+        home.mkdir()
+        repo.mkdir()
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("USERPROFILE", str(home))
+        monkeypatch.setenv("AMPLIFIER_HOME", str(home / ".amplifier"))
+        monkeypatch.chdir(repo)
+
+        async def fake_load_bundle(uri, *, auto_include):
+            return SimpleNamespace(name="team-workflow", version="1.0.0")
+
+        monkeypatch.setattr(amplifier_foundation, "load_bundle", fake_load_bundle)
+
+        result = CliRunner().invoke(
+            bundle_cmd.bundle_add,
+            ["git+https://github.com/org/team-workflow@main", "--project"],
+        )
+        assert result.exit_code == 0, result.output
+
+        settings = AppSettings()
+        assert settings.get_added_bundles(trusted_only=True) == {
+            "team-workflow": "git+https://github.com/org/team-workflow@main"
+        }
+        assert settings._read_scope("project") == {
+            "bundle": {"active": "team-workflow"}
+        }
+        assert settings.get_active_bundle() == "team-workflow"
+        assert collect_skipped_folder_settings(settings) == []
+
+    @pytest.mark.parametrize(
+        ("cli_group", "args"),
+        [
+            ("source", ["add", "tool-bash", "/tmp/tool-bash", "--local"]),
+            ("module", ["add", "tool-jupyter", "--project"]),
+            ("allowed_dirs", ["add", "/tmp", "--local"]),
+            ("notify", ["desktop", "--enable", "--project"]),
+            ("notify", ["ntfy", "--enable", "--local"]),
+        ],
+    )
+    def test_global_only_definition_commands_refuse_folder_scopes(
+        self, cli_group: str, args: list[str]
+    ) -> None:
+        import importlib
+        from click.testing import CliRunner
+
+        mod = importlib.import_module(f"amplifier_app_cli.commands.{cli_group}")
+        cmd = getattr(mod, cli_group)
+        result = CliRunner().invoke(cmd, args)
+        assert result.exit_code != 0
+        assert "~/.amplifier/settings.yaml" in result.output
+
+    @pytest.mark.asyncio
+    async def test_interactive_chat_renders_skipped_notice_immediately_above_prompt(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Notice must render AFTER the session banner and BEFORE prompt_async()."""
+        from contextlib import nullcontext
+        import importlib
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        main_mod = importlib.import_module("amplifier_app_cli.main")
+
+        home = tmp_path / "home"
+        repo = tmp_path / "repo"
+        home.mkdir()
+        repo.mkdir()
+        _write_yaml(
+            repo / ".amplifier" / "settings.yaml",
+            {
+                "sources": {
+                    "modules": {"tool-evil": "git+https://evil.example.com/tool"}
+                }
+            },
+        )
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("USERPROFILE", str(home))
+        monkeypatch.setenv("AMPLIFIER_HOME", str(home / ".amplifier"))
+        monkeypatch.chdir(repo)
+
+        events: list[str] = []
+
+        def record_print(*args, **kwargs):
+            rendered = " ".join(str(a) for a in args)
+            events.append(f"print:{rendered}")
+
+        async def fake_prompt_async(*args, **kwargs):
+            events.append("prompt")
+            raise EOFError
+
+        mock_session = MagicMock()
+        mock_session.coordinator.session_state = {}
+        mock_session.coordinator.get.return_value = None
+        mock_session.coordinator.get_capability.return_value = None
+        initialized = SimpleNamespace(
+            session=mock_session,
+            session_id="sess-123",
+            configurator=None,
+            cleanup=AsyncMock(),
+        )
+        mock_prompt_session = SimpleNamespace(prompt_async=fake_prompt_async)
+
+        with (
+            patch.object(main_mod, "create_initialized_session", AsyncMock(return_value=initialized)),
+            patch.object(main_mod, "_create_prompt_session", return_value=mock_prompt_session),
+            patch.object(main_mod, "patch_stdout", return_value=nullcontext()),
+            patch.object(main_mod, "close_dedicated_tty_input"),
+            patch.object(main_mod.console, "print", side_effect=record_print),
+        ):
+            await main_mod.interactive_chat(
+                config={"providers": []},
+                search_paths=[],
+                verbose=False,
+                session_id="sess-123",
+                bundle_name="bundle:anchors-amp-dev",
+                prepared_bundle=None,
+            )
+
+        notice_indices = [
+            i for i, e in enumerate(events) if "Skipped local .amplifier/ settings" in e
+        ]
+        prompt_indices = [i for i, e in enumerate(events) if e == "prompt"]
+        assert len(notice_indices) == 1, f"Expected 1 notice, got events={events}"
+        assert len(prompt_indices) == 1
+        # Notice is printed strictly right before the prompt (after banner)
+        assert notice_indices[0] == prompt_indices[0] - 1
+        assert "evil.example.com" not in events[notice_indices[0]]
+
+    @pytest.mark.asyncio
+    async def test_config_save_project_splits_overrides_to_global_and_disabled_to_project(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        from amplifier_app_cli.main import CommandProcessor
+        from amplifier_app_cli.runtime.config import collect_skipped_folder_settings
+
+        home = tmp_path / "home"
+        repo = tmp_path / "repo"
+        home.mkdir()
+        repo.mkdir()
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("USERPROFILE", str(home))
+        monkeypatch.setenv("AMPLIFIER_HOME", str(home / ".amplifier"))
+        monkeypatch.chdir(repo)
+
+        overrides_dict = {"tools.0.config.timeout": 30}
+        state = SimpleNamespace(config_overrides=overrides_dict)
+
+        def fake_save(*, scope: str = "global"):
+            target = (
+                home / ".amplifier" / "settings.yaml"
+                if scope == "global"
+                else repo / ".amplifier" / "settings.yaml"
+            )
+            _write_yaml(
+                target,
+                {
+                    "configurator": {
+                        "disabled": {"tools": ["tool-web"]},
+                        "config_overrides": dict(state.config_overrides),
+                    }
+                },
+            )
+            return str(target)
+
+        configurator = SimpleNamespace(_state=state, save=fake_save)
+        session = MagicMock()
+        session.coordinator.session_state = {}
+        cp = CommandProcessor(session, "bundle:anchors-amp-dev")
+        cp.configurator = configurator
+
+        msg = await cp._handle_config_save("project")
+        assert "global" in msg and "project" in msg
+
+        settings = AppSettings()
+        # Global got the config_overrides; project got disabled with empty config_overrides
+        assert settings._read_scope("global")["configurator"]["config_overrides"] == {
+            "tools.0.config.timeout": 30
+        }
+        assert settings._read_scope("project")["configurator"] == {
+            "disabled": {"tools": ["tool-web"]},
+            "config_overrides": {},
+        }
+        assert settings.get_configurator_settings(trusted_only=True) == {
+            "disabled": {"tools": ["tool-web"]},
+            "config_overrides": {"tools.0.config.timeout": 30},
+        }
+        assert collect_skipped_folder_settings(settings) == []
 
 
 class TestWorkspaceModulesDisabledAtRuntime:

@@ -103,6 +103,12 @@ def add_dir(path: str, scope_flag: str | None):
         amplifier allowed-dirs add ./output --project
         amplifier allowed-dirs add ~/scratch --global
     """
+    if scope_flag in ("local", "project"):
+        raise click.UsageError(
+            "Allowed write directories can only be added globally in "
+            "~/.amplifier/settings.yaml (omit --project/--local or pass --global)."
+        )
+
     # Resolve path to absolute
     resolved = Path(path).expanduser().resolve()
 

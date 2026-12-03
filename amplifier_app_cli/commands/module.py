@@ -296,6 +296,12 @@ def module_add(module_id: str, source: str | None, scope_flag: str | None):
         console.print("  amplifier module add tool-jupyter")
         return
 
+    if scope_flag in ("local", "project"):
+        raise click.UsageError(
+            "Modules can only be added globally in ~/.amplifier/settings.yaml "
+            "(omit --project/--local or pass --global)."
+        )
+
     config_manager = create_config_manager()
 
     # Validate scope availability

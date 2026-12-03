@@ -494,9 +494,15 @@ async def create_initialized_session(
             configurator = SessionConfigurator(session, config.prepared_bundle)
             from .project_utils import get_project_slug
 
+            from .lib.settings import AppSettings as _RealAppSettings
+
             app_settings = AppSettings().with_session(session_id, get_project_slug())
             merged = app_settings.get_merged_settings()
             configurator_settings = merged.get("configurator") or {}
+            if isinstance(app_settings, _RealAppSettings):
+                configurator_settings = app_settings.get_configurator_settings(
+                    trusted_only=True
+                )
             await configurator.apply_saved_settings(configurator_settings)
             configurator.take_snapshot()
         except ImportError:

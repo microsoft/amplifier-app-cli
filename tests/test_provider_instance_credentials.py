@@ -224,7 +224,7 @@ class TestBug2ScopeThreading:
     def test_provider_add_scope_option_writes_to_project_scope(
         self, tmp_path, monkeypatch
     ):
-        """`provider add --scope project` must write to project scope, not global."""
+        """`provider add --scope project` defines in global and selects in project."""
         monkeypatch.setattr(Path, "home", lambda: tmp_path)
         settings = _make_settings(tmp_path)
 
@@ -256,16 +256,20 @@ class TestBug2ScopeThreading:
             result = runner.invoke(provider, ["add", "anthropic", "--scope", "project"])
 
         assert result.exit_code == 0, f"Output: {result.output}"
-        assert "saved to project settings" in result.output.lower()
+        normalized_out = " ".join(result.output.lower().split())
+        assert "saved to global settings" in normalized_out
+        assert "selected in project settings" in normalized_out
 
-        project_providers = settings.get_scope_provider_overrides("project")
-        assert len(project_providers) == 1
         global_providers = settings.get_scope_provider_overrides("global")
-        assert len(global_providers) == 0
+        assert len(global_providers) == 1
+        assert global_providers[0]["config"]["default_model"] == "claude-sonnet-4-6"
+        project_providers = settings.get_scope_provider_overrides("project")
+        assert project_providers == [
+            {"module": "provider-anthropic", "config": {"priority": 0}}
+        ]
 
     def test_manage_add_provider_respects_current_scope(self, tmp_path, monkeypatch):
-        """`_manage_add_provider` must write to the scope it's given, not
-        hardcode 'global' (Bug 2)."""
+        """`_manage_add_provider` defines in global and writes a selection stub to `scope`."""
         monkeypatch.setattr(Path, "home", lambda: tmp_path)
         from amplifier_app_cli.commands.provider import _manage_add_provider
 
@@ -294,8 +298,12 @@ class TestBug2ScopeThreading:
             ):
                 _manage_add_provider(settings, scope="local")
 
-        assert len(settings.get_scope_provider_overrides("local")) == 1
-        assert len(settings.get_scope_provider_overrides("global")) == 0
+        assert settings.get_scope_provider_overrides("local") == [
+            {"module": "provider-anthropic", "config": {"priority": 0}}
+        ]
+        global_providers = settings.get_scope_provider_overrides("global")
+        assert len(global_providers) == 1
+        assert global_providers[0]["config"]["default_model"] == "claude-sonnet-4-6"
 
     def test_provider_manage_loop_passes_current_scope_to_add(self, tmp_path):
         """The dashboard's [a] action must forward current_scope, not

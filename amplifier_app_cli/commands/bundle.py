@@ -709,6 +709,19 @@ def bundle_use(name: str, scope_flag: str | None):
         console.print(f"[red]Error:[/red] {escape_markup(e.message)}")
         sys.exit(1)
 
+    # Register in global first when selecting an unregistered bundle for a folder
+    # ("Define in global, select in project/local") so runtime trusts the selection.
+    if scope in ("local", "project"):
+        from ..lib.bundle_loader.discovery import WELL_KNOWN_BUNDLES
+
+        if name not in WELL_KNOWN_BUNDLES and name not in app_settings.get_added_bundles(
+            trusted_only=True
+        ):
+            app_settings.add_bundle(name, uri, scope="global")
+            console.print(
+                f"[dim]Registered bundle '{name}' in ~/.amplifier/settings.yaml[/dim]"
+            )
+
     # Set the bundle
     app_settings.set_active_bundle(name, scope=scope)
 
@@ -859,7 +872,8 @@ def _find_bundle_scope(app_settings: AppSettings) -> ScopeType | None:
 
 
 def _get_bundle_source_scope(app_settings: AppSettings) -> str:
-    """Determine which scope the active bundle comes from."""
+    """Determine which scope the effective active bundle comes from."""
+    active = app_settings.get_active_bundle()
     # Check scopes in precedence order
     scope_labels: list[tuple[ScopeType, str]] = [
         ("local", ".amplifier/settings.local.yaml"),
@@ -871,7 +885,11 @@ def _get_bundle_source_scope(app_settings: AppSettings) -> str:
             continue
         try:
             settings = app_settings._read_scope(scope)
-            if settings and "bundle" in settings and settings["bundle"].get("active"):
+            if (
+                settings
+                and isinstance(settings.get("bundle"), dict)
+                and settings["bundle"].get("active") == active
+            ):
                 return label
         except Exception:
             pass
@@ -892,7 +910,30 @@ def _get_bundle_source_scope(app_settings: AppSettings) -> str:
     is_flag=True,
     help="Add as app bundle (automatically composed with all sessions)",
 )
-def bundle_add(uri: str, name_override: str | None, app: bool):
+@click.option(
+    "--local",
+    "scope_flag",
+    flag_value="local",
+    help="Register globally and select for this folder (.amplifier/settings.local.yaml)",
+)
+@click.option(
+    "--project",
+    "scope_flag",
+    flag_value="project",
+    help="Register globally and select for this project (.amplifier/settings.yaml)",
+)
+@click.option(
+    "--global",
+    "scope_flag",
+    flag_value="global",
+    help="Register globally (~/.amplifier/settings.yaml)",
+)
+def bundle_add(
+    uri: str,
+    name_override: str | None,
+    app: bool,
+    scope_flag: str | None = None,
+):
     """Add a behavior or root bundle.
 
     URI is the location of the bundle (git+https://, file://, etc.).
@@ -918,6 +959,12 @@ def bundle_add(uri: str, name_override: str | None, app: bool):
     Neither needs to be added. Run `amplifier bundle use anchors` to select Anchors.
     When authoring a new root, use Anchors as its canonical base.
     """
+    if app and scope_flag in ("local", "project"):
+        raise click.UsageError(
+            "App bundles (--app) apply to every session and must be added globally "
+            "in ~/.amplifier/settings.yaml (omit --project/--local or pass --global)."
+        )
+
     from amplifier_foundation import load_bundle
 
     from ..lib.bundle_loader.discovery import AppBundleDiscovery
@@ -1018,10 +1065,32 @@ def bundle_add(uri: str, name_override: str | None, app: bool):
             console.print(f"  Version: {bundle_version}")
         if name_override and name_override != bundle_name:
             console.print(f"  [dim](Bundle's canonical name: {bundle_name})[/dim]")
-        console.print("\n[dim]Use 'amplifier bundle list' to see all bundles[/dim]")
-        console.print(
-            f"[dim]Use 'amplifier bundle use {name}' to activate this bundle[/dim]"
-        )
+        if scope_flag in ("local", "project"):
+            try:
+                target_scope, was_fallback = get_effective_scope(
+                    cast(ScopeType, scope_flag),
+                    app_settings,
+                    default_scope="global",
+                )
+            except ScopeNotAvailableError as e:
+                console.print(f"[red]Error:[/red] {escape_markup(e.message)}")
+                sys.exit(1)
+            app_settings.set_active_bundle(name, scope=target_scope)
+            target_file = (
+                ".amplifier/settings.local.yaml"
+                if target_scope == "local"
+                else ".amplifier/settings.yaml"
+                if target_scope == "project"
+                else "~/.amplifier/settings.yaml"
+            )
+            console.print(
+                f"[green]✓ Selected bundle '{name}' in {target_scope} settings ({target_file})[/green]"
+            )
+        else:
+            console.print("\n[dim]Use 'amplifier bundle list' to see all bundles[/dim]")
+            console.print(
+                f"[dim]Use 'amplifier bundle use {name}' to activate this bundle[/dim]"
+            )
 
 
 @bundle.command(name="remove")
