@@ -301,6 +301,8 @@ def _should_use_bundle() -> tuple[bool, str | None, str | None]:
 
 async def _get_mounted_tools_from_bundle_async(
     bundle_name: str,
+    *,
+    explicit_bundle: bool = False,
 ) -> list[dict[str, Any]]:
     """Get actual mounted tool names from a bundle.
 
@@ -308,6 +310,7 @@ async def _get_mounted_tools_from_bundle_async(
 
     Args:
         bundle_name: Name of bundle to load
+        explicit_bundle: True when the user explicitly passed ``--bundle``.
 
     Returns:
         List of tool dicts with name, description, and callable status
@@ -318,12 +321,14 @@ async def _get_mounted_tools_from_bundle_async(
     # Load bundle via unified resolve_config_async (single source of truth)
 
     app_settings = AppSettings()
+    extra_kwargs: dict[str, Any] = {"explicit_bundle": True} if explicit_bundle else {}
 
     try:
         _config, prepared_bundle = await resolve_config_async(
             bundle_name=bundle_name,
             app_settings=app_settings,
             console=console,
+            **extra_kwargs,
         )
     except Exception as e:
         raise ValueError(f"Failed to load bundle '{bundle_name}': {e}") from e
@@ -373,6 +378,7 @@ async def _invoke_tool_from_bundle_async(
     tool_name: str,
     tool_args: dict[str, Any],
     *,
+    explicit_bundle: bool = False,
     emit: Callable[[bool, Any], None] | None = None,
     hard_exit: Callable[[int], Any] = os._exit,
 ) -> Any:
@@ -382,6 +388,7 @@ async def _invoke_tool_from_bundle_async(
         bundle_name: Bundle determining which tools are available
         tool_name: Name of tool to invoke
         tool_args: Arguments to pass to the tool
+        explicit_bundle: True when the user explicitly passed ``--bundle``.
         emit: Optional ``(ok, payload)`` callback invoked with the outcome
             BEFORE session cleanup is entered. ``payload`` is the tool result
             when ``ok`` is True and the raised exception when it is False.
@@ -406,11 +413,13 @@ async def _invoke_tool_from_bundle_async(
     # Load bundle via unified resolve_config_async (single source of truth)
 
     app_settings = AppSettings()
+    extra_kwargs: dict[str, Any] = {"explicit_bundle": True} if explicit_bundle else {}
 
     _config, prepared_bundle = await resolve_config_async(
         bundle_name=bundle_name,
         app_settings=app_settings,
         console=console,
+        **extra_kwargs,
     )
 
     if prepared_bundle is None:
@@ -519,6 +528,7 @@ def tool_list(
     _ensure_provider_configured()
 
     # Determine bundle to use
+    explicit_bundle = bool(bundle)
     use_bundle, default_bundle, _unused = _should_use_bundle()
 
     # Explicit flags override auto-detection
@@ -536,8 +546,13 @@ def tool_list(
 
         console.print(f"[dim]Mounting tools from bundle '{bundle_name}'...[/dim]")
 
+        extra_kwargs: dict[str, Any] = (
+            {"explicit_bundle": True} if explicit_bundle else {}
+        )
         try:
-            tools = asyncio.run(_get_mounted_tools_from_bundle_async(bundle_name))
+            tools = asyncio.run(
+                _get_mounted_tools_from_bundle_async(bundle_name, **extra_kwargs)
+            )
         except Exception as e:
             console.print(f"[red]Error mounting tools:[/red] {escape_markup(e)}")
             sys.exit(1)
@@ -609,6 +624,7 @@ def tool_info(
     _ensure_provider_configured()
 
     # Determine bundle to use
+    explicit_bundle = bool(bundle)
     use_bundle, default_bundle, _unused = _should_use_bundle()
 
     # Explicit flags override auto-detection
@@ -629,8 +645,13 @@ def tool_info(
         # Look up actual mounted tool
         console.print(f"[dim]Mounting tools to get info for '{tool_name}'...[/dim]")
 
+        extra_kwargs: dict[str, Any] = (
+            {"explicit_bundle": True} if explicit_bundle else {}
+        )
         try:
-            tools = asyncio.run(_get_mounted_tools_from_bundle_async(bundle_name))
+            tools = asyncio.run(
+                _get_mounted_tools_from_bundle_async(bundle_name, **extra_kwargs)
+            )
         except Exception as e:
             console.print(f"[red]Error mounting tools:[/red] {escape_markup(e)}")
             sys.exit(1)
@@ -718,6 +739,7 @@ def tool_invoke(tool_name: str, args: tuple[str, ...], bundle: str | None, outpu
             tool_args[key] = value
 
     # Determine bundle
+    explicit_bundle = bool(bundle)
     if bundle:
         bundle_name = bundle
     else:
@@ -741,10 +763,13 @@ def tool_invoke(tool_name: str, args: tuple[str, ...], bundle: str | None, outpu
         else:
             _print_error(tool_name, payload, output)
 
+    extra_kwargs: dict[str, Any] = (
+        {"explicit_bundle": True} if explicit_bundle else {}
+    )
     try:
         result = asyncio.run(
             _invoke_tool_from_bundle_async(
-                bundle_name, tool_name, tool_args, emit=_emit
+                bundle_name, tool_name, tool_args, emit=_emit, **extra_kwargs
             )
         )  # type: ignore[arg-type]
     except Exception as e:

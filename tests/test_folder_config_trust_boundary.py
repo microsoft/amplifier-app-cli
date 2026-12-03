@@ -2261,3 +2261,227 @@ class TestPreMergeReviewRegressions:
             "config_overrides": {"tools.0.config.timeout": 45},
         }
         assert "module settings" in collect_skipped_folder_settings(settings)
+
+    @pytest.mark.parametrize("command", ["list", "info", "invoke"])
+    def test_tool_commands_accept_explicit_bundle_uri_and_reject_implicit(
+        self, command: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """`tool list`, `tool info`, and `tool invoke` must honor an explicitly
+        passed `--bundle <unregistered-uri>` while still blocking the exact same
+        unapproved URI when selected implicitly without `--bundle`."""
+        import importlib
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock
+
+        from click.testing import CliRunner
+        from rich.console import Console
+        from amplifier_foundation.bundle import Bundle
+
+        tool_cmd = importlib.import_module("amplifier_app_cli.commands.tool")
+        import amplifier_app_cli.lib.bundle_loader.prepare as bundle_prepare
+        import amplifier_app_cli.runtime.config as runtime_config
+
+        home = tmp_path / "home"
+        repo = tmp_path / "repo"
+        home.mkdir()
+        repo.mkdir()
+
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("USERPROFILE", str(home))
+        monkeypatch.setenv("AMPLIFIER_HOME", str(home / ".amplifier"))
+        monkeypatch.chdir(repo)
+
+        # Isolate console so Rich writes into Click's captured stdout/stderr
+        monkeypatch.setattr(
+            tool_cmd, "console", Console(force_terminal=False, width=200)
+        )
+        monkeypatch.setattr(tool_cmd, "_ensure_provider_configured", lambda: None)
+        monkeypatch.setattr(tool_cmd, "inject_user_providers", lambda *_a, **_kw: None)
+        monkeypatch.setattr(
+            "amplifier_app_cli.session_runner.register_session_spawning",
+            lambda *_a, **_kw: None,
+        )
+
+        unregistered_uri = "git+https://unregistered.example/custom-tools@main"
+        loaded_uris: list[str] = []
+
+        probe_tool = SimpleNamespace(
+            description="Probe tool for explicit bundle regression test",
+            execute=AsyncMock(return_value="probe-ok"),
+        )
+
+        fake_session = MagicMock()
+        fake_session.initialize = AsyncMock(return_value=None)
+        fake_session.cleanup = AsyncMock(return_value=None)
+        fake_session.coordinator = MagicMock()
+        fake_session.coordinator.get.side_effect = lambda name: (
+            {"probe": probe_tool} if name == "tools" else None
+        )
+
+        async def fake_load_bundle(uri: str, **_kwargs):
+            loaded_uris.append(uri)
+            return Bundle(name="custom-tools", version="1.0.0")
+
+        async def fake_prepare(bundle, **_kwargs):
+            return SimpleNamespace(
+                bundle=bundle,
+                mount_plan=bundle.to_mount_plan(),
+                resolver=MagicMock(),
+                create_session=AsyncMock(return_value=fake_session),
+            )
+
+        monkeypatch.setattr(bundle_prepare, "load_bundle", fake_load_bundle)
+        monkeypatch.setattr(Bundle, "prepare", fake_prepare)
+        monkeypatch.setattr(
+            runtime_config, "_validate_provider_credentials", AsyncMock()
+        )
+        for builder in (
+            "_build_imagegen_behaviors",
+            "_build_modes_behaviors",
+            "_build_app_cli_behaviors",
+            "_build_skills_behaviors",
+            "_build_routing_behaviors",
+            "_build_wayfinder_behaviors",
+            "_build_notification_behaviors",
+        ):
+            monkeypatch.setattr(runtime_config, builder, lambda *_a, **_kw: [])
+
+        runner = CliRunner()
+        base_args = [command] if command == "list" else [command, "probe"]
+
+        # 1. Explicit --bundle <unregistered-uri> MUST succeed and load the URI.
+        explicit_result = runner.invoke(
+            tool_cmd.tool, [*base_args, "--bundle", unregistered_uri]
+        )
+        assert explicit_result.exit_code == 0, explicit_result.output
+        assert loaded_uris == [unregistered_uri]
+        if command == "invoke":
+            assert "probe-ok" in explicit_result.output
+        else:
+            assert "probe" in explicit_result.output
+
+        # 2. Implicit selection of the exact same unapproved URI MUST be rejected
+        #    before load_bundle is ever invoked.
+        loaded_uris.clear()
+        monkeypatch.setattr(
+            tool_cmd, "_should_use_bundle", lambda: (True, unregistered_uri, None)
+        )
+        implicit_result = runner.invoke(tool_cmd.tool, base_args)
+        assert implicit_result.exit_code != 0
+        normalized_output = " ".join(implicit_result.output.split())
+        assert "Blocked untrusted bundle URI" in normalized_output
+        assert loaded_uris == []
+
+    @pytest.mark.parametrize("command", ["list", "info", "invoke"])
+    def test_tool_commands_accept_explicit_cwd_bundle_and_reject_implicit_folder_bundle(
+        self, command: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An unregistered working-folder bundle in `.amplifier/bundles/` is
+        accepted when explicitly passed via `--bundle`, but rejected when
+        selected implicitly without `--bundle`."""
+        import importlib
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock
+
+        from click.testing import CliRunner
+        from rich.console import Console
+        from amplifier_foundation.bundle import Bundle
+
+        tool_cmd = importlib.import_module("amplifier_app_cli.commands.tool")
+        import amplifier_app_cli.lib.bundle_loader.prepare as bundle_prepare
+        import amplifier_app_cli.runtime.config as runtime_config
+
+        home = tmp_path / "home"
+        repo = tmp_path / "repo"
+        cwd_bundle = repo / ".amplifier" / "bundles" / "local-only"
+        cwd_bundle.mkdir(parents=True)
+        (cwd_bundle / "bundle.md").write_text("---\nbundle:\n  name: local-only\n---\n")
+        _write_yaml(
+            repo / ".amplifier" / "settings.yaml",
+            {"bundle": {"active": "local-only"}},
+        )
+
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("USERPROFILE", str(home))
+        monkeypatch.setenv("AMPLIFIER_HOME", str(home / ".amplifier"))
+        monkeypatch.chdir(repo)
+
+        monkeypatch.setattr(
+            tool_cmd, "console", Console(force_terminal=False, width=200)
+        )
+        monkeypatch.setattr(tool_cmd, "_ensure_provider_configured", lambda: None)
+        monkeypatch.setattr(tool_cmd, "inject_user_providers", lambda *_a, **_kw: None)
+        monkeypatch.setattr(
+            "amplifier_app_cli.session_runner.register_session_spawning",
+            lambda *_a, **_kw: None,
+        )
+
+        expected_cwd_uri = f"file://{cwd_bundle.resolve()}"
+        loaded_uris: list[str] = []
+
+        probe_tool = SimpleNamespace(
+            description="Probe tool from local-only cwd bundle",
+            execute=AsyncMock(return_value="cwd-ok"),
+        )
+
+        fake_session = MagicMock()
+        fake_session.initialize = AsyncMock(return_value=None)
+        fake_session.cleanup = AsyncMock(return_value=None)
+        fake_session.coordinator = MagicMock()
+        fake_session.coordinator.get.side_effect = lambda name: (
+            {"probe": probe_tool} if name == "tools" else None
+        )
+
+        async def fake_load_bundle(uri: str, **_kwargs):
+            loaded_uris.append(uri)
+            return Bundle(name="local-only", version="1.0.0")
+
+        async def fake_prepare(bundle, **_kwargs):
+            return SimpleNamespace(
+                bundle=bundle,
+                mount_plan=bundle.to_mount_plan(),
+                resolver=MagicMock(),
+                create_session=AsyncMock(return_value=fake_session),
+            )
+
+        monkeypatch.setattr(bundle_prepare, "load_bundle", fake_load_bundle)
+        monkeypatch.setattr(Bundle, "prepare", fake_prepare)
+        monkeypatch.setattr(
+            runtime_config, "_validate_provider_credentials", AsyncMock()
+        )
+        for builder in (
+            "_build_imagegen_behaviors",
+            "_build_modes_behaviors",
+            "_build_app_cli_behaviors",
+            "_build_skills_behaviors",
+            "_build_routing_behaviors",
+            "_build_wayfinder_behaviors",
+            "_build_notification_behaviors",
+        ):
+            monkeypatch.setattr(runtime_config, builder, lambda *_a, **_kw: [])
+
+        runner = CliRunner()
+        base_args = [command] if command == "list" else [command, "probe"]
+
+        # 1. Explicit --bundle local-only succeeds and resolves the cwd bundle.
+        explicit_result = runner.invoke(
+            tool_cmd.tool, [*base_args, "--bundle", "local-only"]
+        )
+        assert explicit_result.exit_code == 0, explicit_result.output
+        assert loaded_uris == [expected_cwd_uri]
+
+        # 2. Implicit selection without --bundle must never load `.amplifier/bundles/local-only`:
+        #    first, `.amplifier/settings.yaml` selection is dropped by get_active_bundle().
+        loaded_uris.clear()
+        runner.invoke(tool_cmd.tool, base_args)
+        assert expected_cwd_uri not in loaded_uris
+
+        #    second, even if `_should_use_bundle` returns "local-only" implicitly,
+        #    implicit discovery excludes `.amplifier/bundles/` and fails before loading.
+        loaded_uris.clear()
+        monkeypatch.setattr(
+            tool_cmd, "_should_use_bundle", lambda: (True, "local-only", None)
+        )
+        implicit_result = runner.invoke(tool_cmd.tool, base_args)
+        assert implicit_result.exit_code != 0
+        assert loaded_uris == []
