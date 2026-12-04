@@ -76,7 +76,7 @@ def _resolve_cleanup_timeout(app_settings: Any | None = None) -> float:
 
     if raw is None and app_settings is not None:
         try:
-            tool_cfg = (app_settings.get_merged_settings() or {}).get("tool") or {}
+            tool_cfg = (app_settings.get_trusted_settings() or {}).get("tool") or {}
             if isinstance(tool_cfg, dict):
                 raw = tool_cfg.get("cleanup_timeout_seconds")
                 source = "settings tool.cleanup_timeout_seconds"

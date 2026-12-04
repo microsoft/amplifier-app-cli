@@ -45,18 +45,40 @@ def _is_pure_provider_priority_selection(
 
 
 def _is_pure_folder_filesystem_deny(row: Any) -> bool:
-    """True when ``row`` only narrows `tool-filesystem` via `denied_write_paths`."""
+    """True when ``row`` only narrows `tool-filesystem` or `tool-image` access."""
     if not isinstance(row, dict):
         return False
-    if set(row.keys()) - {"module", "config"} or row.get("module") != "tool-filesystem":
+    if set(row.keys()) - {"module", "config"}:
         return False
+    module = row.get("module")
     cfg = row.get("config")
-    if not isinstance(cfg, dict) or set(cfg.keys()) != {"denied_write_paths"}:
+    if not isinstance(cfg, dict) or not cfg:
         return False
-    denies = cfg["denied_write_paths"]
-    return denies is None or (
-        isinstance(denies, list) and all(isinstance(p, str) for p in denies)
-    )
+    if module == "tool-filesystem":
+        if set(cfg.keys()) - {"denied_write_paths", "denied_read_paths"}:
+            return False
+        for key in ("denied_write_paths", "denied_read_paths"):
+            if key in cfg:
+                denies = cfg[key]
+                if not (
+                    isinstance(denies, list) and all(isinstance(p, str) for p in denies)
+                ):
+                    return False
+        return True
+    if module == "tool-image":
+        if set(cfg.keys()) - {"allow_paid", "denied_write_paths", "denied_read_paths"}:
+            return False
+        if "allow_paid" in cfg and cfg["allow_paid"] is not False:
+            return False
+        for key in ("denied_write_paths", "denied_read_paths"):
+            if key in cfg:
+                denies = cfg[key]
+                if not (
+                    isinstance(denies, list) and all(isinstance(p, str) for p in denies)
+                ):
+                    return False
+        return True
+    return False
 
 
 def collect_skipped_folder_settings(app_settings: AppSettings) -> list[str]:
@@ -86,9 +108,12 @@ def collect_skipped_folder_settings(app_settings: AppSettings) -> list[str]:
     if not isinstance(full_merged, dict) or not isinstance(trusted_merged, dict):
         return skipped
 
-    if set(app_settings.get_app_bundles()) != set(
-        app_settings.get_app_bundles(trusted_only=True)
-    ):
+    full_app = app_settings.get_app_bundles()
+    trusted_app = app_settings.get_app_bundles(trusted_only=True)
+    trusted_app_strs = {b for b in trusted_app if isinstance(b, str)}
+    if any(not isinstance(b, str) or b not in trusted_app_strs for b in full_app) or {
+        b for b in full_app if isinstance(b, str)
+    } != trusted_app_strs:
         _add("app bundles")
     if app_settings.get_added_bundles() != app_settings.get_added_bundles(
         trusted_only=True
@@ -115,7 +140,12 @@ def collect_skipped_folder_settings(app_settings: AppSettings) -> list[str]:
 
     # Inspect raw folder scopes directly so priority-only provider stubs and
     # narrow-only denies are recognized cleanly without false positives.
-    trusted_providers = (trusted_merged.get("config") or {}).get("providers", [])
+    trusted_cfg_section = trusted_merged.get("config")
+    trusted_providers = (
+        trusted_cfg_section.get("providers", [])
+        if isinstance(trusted_cfg_section, dict)
+        else []
+    )
     trusted_identities = {
         str(p.get("id") or p.get("module"))
         for p in (trusted_providers if isinstance(trusted_providers, list) else [])
@@ -136,8 +166,12 @@ def collect_skipped_folder_settings(app_settings: AppSettings) -> list[str]:
     for layer in folder_layers:
         if "provider" in layer:
             _add("providers")
+        if "tool" in layer and layer.get("tool") is not None:
+            _add("tool settings")
         cfg = layer.get("config")
-        if isinstance(cfg, dict):
+        if cfg is not None and not isinstance(cfg, dict):
+            _add("providers")
+        elif isinstance(cfg, dict):
             layer_providers = cfg.get("providers")
             if layer_providers is not None:
                 if not isinstance(layer_providers, list):
@@ -152,10 +186,15 @@ def collect_skipped_folder_settings(app_settings: AppSettings) -> list[str]:
                             _add("providers")
             layer_tools = cfg.get("tools")
             if layer_tools is not None:
-                _add("tool settings")
+                if not isinstance(layer_tools, list) or any(
+                    not _is_pure_folder_filesystem_deny(r) for r in layer_tools
+                ):
+                    _add("tool settings")
 
         layer_modules = layer.get("modules")
-        if isinstance(layer_modules, dict):
+        if layer_modules is not None and not isinstance(layer_modules, dict):
+            _add("module sources")
+        elif isinstance(layer_modules, dict):
             for cat, entries in layer_modules.items():
                 if cat == "tools":
                     if not isinstance(entries, list) or any(
@@ -870,9 +909,17 @@ def _image_settings_policy(
     project_slug: str | None,
 ) -> tuple[dict[str, Any], list[list[Any]]]:
     """Read shared settings without rewriting them or weakening old denials."""
+    import yaml
     from amplifier_foundation.settings import read_yaml
 
     from ..paths import get_amplifier_home
+
+    def _safe_read_yaml(path: Path) -> dict[str, Any]:
+        try:
+            data = read_yaml(path)
+        except (ValueError, yaml.YAMLError, OSError):
+            return {}
+        return data if isinstance(data, dict) else {}
 
     paths = copy.copy(app_settings.paths)
     effective = app_settings
@@ -894,54 +941,68 @@ def _image_settings_policy(
     trusted_layers = [
         settings,
         *(
-            read_yaml(path)
+            _safe_read_yaml(path)
             for path in (paths.global_settings, paths.session_settings)
             if path is not None
         ),
     ]
     untrusted_layers = [
-        read_yaml(path)
+        _safe_read_yaml(path)
         for path in (paths.project_settings, paths.local_settings)
         if path is not None
     ]
     declarations: list[list[Any]] = []
     for layer in trusted_layers:
-        declarations.extend(
-            layer.get(section, {}).get("tools", [])
-            for section in ("config", "modules")
-        )
-        declarations.append(
-            [
-                {"module": module, "config": row.get("config", {})}
-                for module, row in layer.get("overrides", {}).items()
-                if module in {"tool-image", "tool-filesystem"}
-                and isinstance(row, dict)
-            ]
-        )
+        if not isinstance(layer, dict):
+            continue
+        for section in ("config", "modules"):
+            sec = layer.get(section)
+            tools_val = sec.get("tools", []) if isinstance(sec, dict) else []
+            if isinstance(tools_val, list):
+                declarations.append(tools_val)
+        overrides_sec = layer.get("overrides")
+        if isinstance(overrides_sec, dict):
+            declarations.append(
+                [
+                    {"module": module, "config": row.get("config", {})}
+                    for module, row in overrides_sec.items()
+                    if module in {"tool-image", "tool-filesystem"}
+                    and isinstance(row, dict)
+                ]
+            )
         legacy = layer.get("image_generation")
         if isinstance(legacy, dict) and legacy.get("mode") == "off":
             declarations.append(
                 [{"module": "tool-image", "config": {"allow_paid": False}}]
             )
     for layer in untrusted_layers:
+        if not isinstance(layer, dict):
+            continue
         legacy = layer.get("image_generation")
         if isinstance(legacy, dict) and legacy.get("mode") == "off":
             declarations.append(
                 [{"module": "tool-image", "config": {"allow_paid": False}}]
             )
         for section in ("config", "modules"):
-            for row in layer.get(section, {}).get("tools", []):
+            sec = layer.get(section)
+            tools_val = sec.get("tools", []) if isinstance(sec, dict) else []
+            if not isinstance(tools_val, list):
+                continue
+            for row in tools_val:
                 if (
                     isinstance(row, dict)
                     and row.get("module") in {"tool-image", "tool-filesystem"}
                     and isinstance(row.get("config"), dict)
                 ):
-                    deny_only = {
-                        k: v
-                        for k, v in row["config"].items()
-                        if k in {"denied_read_paths", "denied_write_paths"}
-                        or (k == "allow_paid" and v is False)
-                    }
+                    deny_only: dict[str, Any] = {}
+                    for k, v in row["config"].items():
+                        if k in {"denied_read_paths", "denied_write_paths"}:
+                            if isinstance(v, list):
+                                valid_paths = [p for p in v if isinstance(p, str)]
+                                if valid_paths:
+                                    deny_only[k] = valid_paths
+                        elif k == "allow_paid" and v is False:
+                            deny_only[k] = False
                     if deny_only:
                         declarations.append(
                             [{"module": row["module"], "config": deny_only}]

@@ -77,6 +77,84 @@ def _display_name(module_id: str) -> str:
     return module_id.replace("provider-", "")
 
 
+def _effective_priority(entry: dict[str, Any]) -> int:
+    """Return an entry's integer priority, defaulting to 100 when absent/invalid."""
+    cfg = entry.get("config")
+    if isinstance(cfg, dict):
+        pri = cfg.get("priority")
+        if isinstance(pri, int) and not isinstance(pri, bool):
+            return pri
+    return 100
+
+
+def _next_global_priority(global_providers: list[dict[str, Any]]) -> int:
+    """Compute a global priority that never displaces any existing global provider."""
+    valid_entries = [p for p in global_providers if isinstance(p, dict)]
+    if not valid_entries:
+        return 1
+    return max(_effective_priority(p) for p in valid_entries) + 1
+
+
+def _merge_edited_global_config(
+    new_config: dict[str, Any],
+    target_entry: dict[str, Any] | None,
+    global_providers: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Build the saved global config for an edited provider profile.
+
+    Preserves the target profile's stored global ``priority`` verbatim —
+    including keeping ``priority`` absent when it was absent in global settings
+    — so a folder's effective priority (e.g. ``0``) never leaks into
+    ``~/.amplifier/settings.yaml`` and alters defaults in unrelated folders.
+    """
+    cleaned = {k: v for k, v in new_config.items() if k != "priority"}
+    if target_entry is not None:
+        target_cfg = target_entry.get("config")
+        if isinstance(target_cfg, dict) and "priority" in target_cfg:
+            cleaned["priority"] = target_cfg["priority"]
+    else:
+        cleaned["priority"] = _next_global_priority(global_providers)
+    return cleaned
+
+
+def _build_trusted_provider_source_map(settings: AppSettings) -> dict[str, str]:
+    """Map each configured provider key to its effective scope under trusted rules.
+
+    Mirrors ``AppSettings.get_provider_overrides(trusted_only=True)``: only pure
+    folder priority selections targeting an existing global provider count, and
+    a valid ``local`` selection supersedes ``project``.
+    """
+    from ..lib.settings import is_pure_provider_priority_selection
+
+    source_map: dict[str, str] = {}
+    global_providers = settings.get_scope_provider_overrides("global")
+    trusted_identities = {
+        str(p.get("id") or p.get("module"))
+        for p in global_providers
+        if isinstance(p, dict) and (p.get("id") or p.get("module"))
+    }
+    for check_scope in ("local", "project"):
+        scope_providers = settings.get_scope_provider_overrides(
+            cast(Scope, check_scope)
+        )
+        valid_rows = [
+            p
+            for p in scope_providers
+            if is_pure_provider_priority_selection(p, trusted_identities)
+        ]
+        if valid_rows:
+            for p in valid_rows:
+                key = _provider_key(p)
+                if key:
+                    source_map[key] = check_scope
+            break
+    for p in global_providers:
+        key = _provider_key(p)
+        if key and key not in source_map:
+            source_map[key] = "global"
+    return source_map
+
+
 def _find_global_target_entry(
     global_providers: list[dict[str, Any]],
     selected_entry: dict[str, Any],
@@ -125,14 +203,7 @@ def _find_global_target_entry(
         p for p in unnamed_candidates if _non_priority_signature(p) == selected_sig
     ]
     pool = exact_matches or unnamed_candidates
-    return min(
-        pool,
-        key=lambda p: (
-            p.get("config", {}).get("priority", 100)
-            if isinstance(p.get("config"), dict)
-            else 100
-        ),
-    )
+    return min(pool, key=_effective_priority)
 
 
 def _find_provider_entry(
@@ -198,12 +269,17 @@ def _id_collision_status(
     if _id_collides(settings.get_scope_provider_overrides(scope), candidate_id):
         return True, None
 
-    for other_scope in ("global", "project", "local"):
+    # Only check trusted scopes for cross-scope shadowing warnings; untrusted
+    # folder files cannot define provider instances and must not spoof collisions.
+    for other_scope in ("global", "session"):
         if other_scope == scope:
             continue
-        other_providers = settings.get_scope_provider_overrides(
-            cast(Scope, other_scope)
-        )
+        try:
+            other_providers = settings.get_scope_provider_overrides(
+                cast(Scope, other_scope)
+            )
+        except ValueError:
+            continue
         if _id_collides(other_providers, candidate_id):
             return False, (
                 f"An instance with id '{candidate_id}' already exists in "
@@ -219,7 +295,7 @@ def _find_claimed_env_var_owner(settings: AppSettings, env_var: str) -> str:
     / §6 UX copy). Falls back to a generic label if no matching entry is
     found (e.g. the claim came from a hand-edited literal value)."""
     placeholder = f"${{{env_var}}}"
-    for p in settings.get_provider_overrides():
+    for p in settings.get_provider_overrides(trusted_only=True):
         config = p.get("config", {})
         if isinstance(config, dict) and placeholder in config.values():
             module = p.get("module", "")
@@ -251,7 +327,7 @@ def _count_instances_using_env_var(settings: AppSettings, env_var: str) -> int:
     """
     placeholder = f"${{{env_var}}}"
     count = 0
-    for p in settings.get_provider_overrides():
+    for p in settings.get_provider_overrides(trusted_only=True):
         config = p.get("config", {})
         if isinstance(config, dict) and placeholder in config.values():
             count += 1
@@ -624,21 +700,17 @@ def provider_add(ctx: click.Context, provider_type: str | None, scope: str) -> N
         instance_id = Prompt.ask("Enter an ID for this instance", default=suggested_id)
 
         # Bug 1: id-uniqueness (NFC-normalized) -- definitions always save in
-        # global scope, so check global collision as well as target_scope.
+        # global scope, so check global collision only (untrusted folder entries
+        # cannot define instances and must not block adding a global profile).
         blocked_global, warning_global = _id_collision_status(
             settings, "global", instance_id
         )
-        blocked_target, warning_target = _id_collision_status(
-            settings, target_scope, instance_id
-        )
-        warning = warning_target or warning_global
-        if warning and not (blocked_global or blocked_target):
-            console.print(f"[yellow]{warning}[/yellow]")
-        if blocked_global or blocked_target:
-            collision_scope = target_scope if blocked_target else "global"
+        if warning_global and not blocked_global:
+            console.print(f"[yellow]{warning_global}[/yellow]")
+        if blocked_global:
             console.print(
                 f"[red]An instance with id '{instance_id}' already exists "
-                f"in {collision_scope} scope.[/red]"
+                f"in global scope.[/red]"
             )
             ctx.exit(1)
 
@@ -678,36 +750,27 @@ def provider_add(ctx: click.Context, provider_type: str | None, scope: str) -> N
         console.print("[red]Configuration cancelled.[/red]")
         return
 
-    # Determine priority: first provider = 1, subsequent = max_existing + 1
-    if not existing_providers:
-        priority = 1
-    else:
-        priority = _get_max_priority(existing_providers) + 1
-
-    config_with_priority = {**config, "priority": priority}
-
-    # Build provider entry
-    provider_entry: dict[str, Any] = {
-        "module": module_id,
-        "config": config_with_priority,
-    }
-    if instance_id:
-        provider_entry["id"] = instance_id
+    clean_config = {k: v for k, v in config.items() if k != "priority"}
 
     # Determine source
     effective_sources = get_effective_provider_sources(settings)
     source = effective_sources.get(module_id)
-    if source:
-        provider_entry["source"] = source
 
     # Save full definition to global settings — under "Select, never define",
-    # provider setup always lives in ~/.amplifier/settings.yaml. When target_scope
-    # is project or local, also write a priority-selection stub to that folder scope.
+    # provider setup always lives in ~/.amplifier/settings.yaml. Compute global
+    # priority strictly from global_providers (never folder-merged priorities)
+    # so adding a provider inside a folder never displaces the global default.
     with settings._scope_lock("global"):
         global_settings = settings._read_scope("global")
-        global_providers = (global_settings.get("config") or {}).get("providers", [])
-        if not isinstance(global_providers, list):
-            global_providers = []
+        global_cfg = global_settings.get("config")
+        raw_providers = (
+            global_cfg.get("providers", []) if isinstance(global_cfg, dict) else []
+        )
+        global_providers = (
+            [p for p in raw_providers if isinstance(p, dict)]
+            if isinstance(raw_providers, list)
+            else []
+        )
 
         if instance_id and _id_collides(global_providers, instance_id):
             console.print(
@@ -718,21 +781,54 @@ def provider_add(ctx: click.Context, provider_type: str | None, scope: str) -> N
             ctx.exit(1)
 
         if instance_id:
+            entry_config = {
+                **clean_config,
+                "priority": _next_global_priority(global_providers),
+            }
+            provider_entry: dict[str, Any] = {
+                "module": module_id,
+                "id": instance_id,
+                "config": entry_config,
+            }
+            if source:
+                provider_entry["source"] = source
             global_providers.append(provider_entry)
         else:
-            old_entry = next(
-                (p for p in global_providers if p.get("module") == module_id), None
+            old_idx = next(
+                (
+                    i
+                    for i, p in enumerate(global_providers)
+                    if not p.get("id") and p.get("module") == module_id
+                ),
+                None,
             )
+            old_entry = global_providers[old_idx] if old_idx is not None else None
             if old_entry is not None:
-                provider_entry["config"] = _preserve_reserved_keys(
-                    old_entry.get("config"), provider_entry["config"]
+                merged_cfg = _preserve_reserved_keys(
+                    old_entry.get("config"), clean_config
                 )
-            global_providers = [
-                p for p in global_providers if p.get("module") != module_id
-            ]
-            global_providers.append(provider_entry)
+                entry_config = _merge_edited_global_config(
+                    merged_cfg, old_entry, global_providers
+                )
+            else:
+                entry_config = {
+                    **clean_config,
+                    "priority": _next_global_priority(global_providers),
+                }
+            provider_entry = {
+                "module": module_id,
+                "config": entry_config,
+            }
+            if source:
+                provider_entry["source"] = source
+            if old_idx is not None:
+                global_providers[old_idx] = provider_entry
+            else:
+                global_providers.append(provider_entry)
 
-        global_settings.setdefault("config", {})["providers"] = global_providers
+        if not isinstance(global_settings.get("config"), dict):
+            global_settings["config"] = {}
+        global_settings["config"]["providers"] = global_providers
         settings._write_scope("global", global_settings)
 
     if target_scope != "global":
@@ -800,9 +896,7 @@ def provider_list(scope: str | None, compact: bool, detailed: bool, fmt: str) ->
             console.print("Run: [cyan]amplifier provider add[/cyan]")
             return
 
-        priorities = [
-            (p.get("config", {}) or {}).get("priority", 100) for p in providers
-        ]
+        priorities = [_effective_priority(p) for p in providers]
         min_priority = min(priorities) if priorities else 0
 
         items: list[dict[str, Any]] = []
@@ -810,11 +904,11 @@ def provider_list(scope: str | None, compact: bool, detailed: bool, fmt: str) ->
             module = p.get("module", "unknown")
             display = p.get("id") or _display_name(module)
             ptype = _display_name(module)
-            config = p.get("config", {})
+            config = p.get("config")
             model = (
                 config.get("default_model", "-") if isinstance(config, dict) else "-"
             )
-            pri = config.get("priority", 100) if isinstance(config, dict) else 100
+            pri = _effective_priority(p)
             is_primary = pri == min_priority
             items.append(
                 {
@@ -844,20 +938,11 @@ def provider_list(scope: str | None, compact: bool, detailed: bool, fmt: str) ->
             console.print("Run: [cyan]amplifier provider add[/cyan]")
             return
 
-        # Build source_map: highest-priority scope wins
-        source_map: dict[str, str] = {}
-        for check_scope in ("local", "project", "global"):
-            scope_providers = settings.get_scope_provider_overrides(check_scope)
-            for p in scope_providers:
-                key = p.get("id") or p.get("module", "")
-                if key and key not in source_map:
-                    source_map[key] = check_scope
+        # Build source_map matching trusted runtime rules (pure folder priority
+        # selections only; local supersedes project).
+        source_map = _build_trusted_provider_source_map(settings)
 
-        priorities_list: list[int] = []
-        for p in providers:
-            config = p.get("config", {})
-            pri = config.get("priority", 100) if isinstance(config, dict) else 100
-            priorities_list.append(pri)
+        priorities_list = [_effective_priority(p) for p in providers]
         min_priority = min(priorities_list) if priorities_list else 0
 
         items = []
@@ -869,9 +954,9 @@ def provider_list(scope: str | None, compact: bool, detailed: bool, fmt: str) ->
             model = (
                 config.get("default_model", "-") if isinstance(config, dict) else "-"
             )
-            pri = config.get("priority", 100) if isinstance(config, dict) else 100
+            pri = _effective_priority(p)
             is_primary = pri == min_priority
-            key = p.get("id") or module
+            key = _provider_key(p)
             source = source_map.get(key, "global")
             items.append(
                 {
@@ -914,7 +999,7 @@ def provider_remove(name: str) -> None:
     _ensure_providers_ready()
 
     settings = _get_settings()
-    providers = settings.get_provider_overrides()
+    providers = settings.get_provider_overrides(trusted_only=True)
 
     entry = _find_provider_entry(providers, name)
     if entry is None:
@@ -1032,58 +1117,52 @@ def provider_edit(name: str, scope: str) -> None:
         existing_config if isinstance(existing_config, dict) else None, new_config
     )
 
-    # Preserve priority from existing config
-    priority = (
-        existing_config.get("priority", 1) if isinstance(existing_config, dict) else 1
-    )
-    new_config_with_priority = {**new_config, "priority": priority}
-
-    # Build updated entry
-    updated_entry: dict[str, Any] = {
-        "module": module_id,
-        "config": new_config_with_priority,
-    }
-    if entry.get("id"):
-        updated_entry["id"] = entry["id"]
-    if entry.get("source"):
-        updated_entry["source"] = entry["source"]
-
     # Update in global settings by matching the selected profile's stable
     # identity (never re-resolving `name` against global priorities, which can
-    # differ from folder-merged priorities and overwrite a sibling profile).
+    # differ from folder-merged priorities and overwrite a sibling profile) and
+    # preserving the profile's stored global priority verbatim (including when
+    # absent) so a folder's effective priority never leaks into global settings.
     target_scope = cast(Scope, scope)
-    global_providers = settings.get_scope_provider_overrides("global")
-    target_entry = _find_global_target_entry(global_providers, entry)
+    with settings._scope_lock("global"):
+        global_settings = settings._read_scope("global")
+        global_cfg = global_settings.get("config")
+        raw_providers = (
+            global_cfg.get("providers", []) if isinstance(global_cfg, dict) else []
+        )
+        global_providers = (
+            [p for p in raw_providers if isinstance(p, dict)]
+            if isinstance(raw_providers, list)
+            else []
+        )
+        target_entry = _find_global_target_entry(global_providers, entry)
 
-    # Preserve the profile's stored global priority in ~/.amplifier/settings.yaml
-    # so a folder-level priority selection (e.g. priority: 0) never leaks into
-    # global settings and alters the user's global default in other folders.
-    if target_entry is not None and isinstance(target_entry.get("config"), dict):
-        updated_entry = {
-            **updated_entry,
-            "config": {
-                **updated_entry["config"],
-                "priority": target_entry["config"].get("priority", priority),
-            },
+        updated_entry: dict[str, Any] = {
+            "module": module_id,
+            "config": _merge_edited_global_config(
+                new_config, target_entry, global_providers
+            ),
         }
+        if entry.get("id"):
+            updated_entry["id"] = entry["id"]
+        if entry.get("source"):
+            updated_entry["source"] = entry["source"]
 
-    new_list = []
-    replaced = False
-    for p in global_providers:
-        if not replaced and target_entry is not None and p is target_entry:
+        new_list = []
+        replaced = False
+        for p in global_providers:
+            if not replaced and target_entry is not None and p is target_entry:
+                new_list.append(updated_entry)
+                replaced = True
+            else:
+                new_list.append(p)
+
+        if not replaced:
             new_list.append(updated_entry)
-            replaced = True
-        else:
-            new_list.append(p)
 
-    if not replaced:
-        new_list.append(updated_entry)
-
-    global_settings = settings._read_scope("global")
-    if "config" not in global_settings:
-        global_settings["config"] = {}
-    global_settings["config"]["providers"] = new_list
-    settings._write_scope("global", global_settings)
+        if not isinstance(global_settings.get("config"), dict):
+            global_settings["config"] = {}
+        global_settings["config"]["providers"] = new_list
+        settings._write_scope("global", global_settings)
 
     if target_scope != "global":
         settings.select_provider_priority(
@@ -1230,7 +1309,7 @@ def provider_models(ctx: click.Context, provider_id: str | None) -> None:
         module_id = _normalize_module_id(provider_id)
         display = _display_name(module_id)
         manager = ProviderManager(config_manager)
-        stored_config = manager.get_provider_config(module_id)
+        stored_config = manager.get_provider_config(module_id, trusted_only=True)
 
     # Fetch models
     try:
@@ -1306,7 +1385,7 @@ def provider_login(ctx: click.Context, provider_id: str) -> None:
     # name. Login can replace credentials, so a module-only match must never
     # choose among several accounts by priority or list order.
     settings = _get_settings()
-    providers = settings.get_provider_overrides()
+    providers = settings.get_provider_overrides(trusted_only=True)
     matches = [
         entry
         for entry in providers
@@ -1426,14 +1505,8 @@ def provider_manage_loop(settings: AppSettings, scope: Scope = "global") -> Scop
         if not providers:
             console.print("\n  [dim]No providers configured.[/dim]\n")
         else:
-            # Build source map: which scope contributed each provider
-            source_map: dict[str, str] = {}
-            for check_scope in ("local", "project", "global"):
-                scope_providers = settings.get_scope_provider_overrides(check_scope)  # type: ignore[arg-type]
-                for p in scope_providers:
-                    key = _provider_key(p)
-                    if key and key not in source_map:
-                        source_map[key] = check_scope
+            # Build source map matching trusted runtime rules
+            source_map = _build_trusted_provider_source_map(settings)
 
             table = Table(title="Configured Providers")
             table.add_column("#", justify="right", width=3)
@@ -1444,11 +1517,7 @@ def provider_manage_loop(settings: AppSettings, scope: Scope = "global") -> Scop
             table.add_column("Source", style="dim")
 
             # Find min priority for star marker
-            priorities = []
-            for p in providers:
-                config = p.get("config", {})
-                pri = config.get("priority", 100) if isinstance(config, dict) else 100
-                priorities.append(pri)
+            priorities = [_effective_priority(p) for p in providers]
             min_priority = min(priorities) if priorities else 0
 
             for i, p in enumerate(providers, 1):
@@ -1461,7 +1530,7 @@ def provider_manage_loop(settings: AppSettings, scope: Scope = "global") -> Scop
                     if isinstance(config, dict)
                     else "-"
                 )
-                pri = config.get("priority", 100) if isinstance(config, dict) else 100
+                pri = _effective_priority(p)
 
                 is_primary = pri == min_priority
                 name_col = f"★ {display}" if is_primary else f"  {display}"
@@ -1578,21 +1647,17 @@ def _manage_add_provider(settings: AppSettings, scope: Scope = "global") -> None
                 return
 
             # Bug 1: id-uniqueness (NFC-normalized) -- definitions save in global
-            # scope, so check global collision as well as target scope.
+            # scope, so check global collision only (untrusted folder entries
+            # cannot define instances and must not block adding a global profile).
             blocked_global, warning_global = _id_collision_status(
                 settings, "global", candidate_id
             )
-            blocked_target, warning_target = _id_collision_status(
-                settings, scope, candidate_id
-            )
-            warning = warning_target or warning_global
-            if warning and not (blocked_global or blocked_target):
-                console.print(f"  [yellow]{warning}[/yellow]")
-            if blocked_global or blocked_target:
-                collision_scope = scope if blocked_target else "global"
+            if warning_global and not blocked_global:
+                console.print(f"  [yellow]{warning_global}[/yellow]")
+            if blocked_global:
                 console.print(
                     f"  [red]An instance with id '{candidate_id}' already "
-                    f"exists in {collision_scope} scope.[/red]"
+                    f"exists in global scope.[/red]"
                 )
                 continue
             instance_id = candidate_id
@@ -1635,35 +1700,26 @@ def _manage_add_provider(settings: AppSettings, scope: Scope = "global") -> None
         console.print("  [red]Configuration cancelled.[/red]")
         return
 
-    # Determine priority
-    if not existing_providers:
-        priority = 1
-    else:
-        priority = _get_max_priority(existing_providers) + 1
-
-    config_with_priority = {**config, "priority": priority}
-
-    # Build provider entry
-    provider_entry: dict[str, Any] = {
-        "module": module_id,
-        "config": config_with_priority,
-    }
-    if instance_id:
-        provider_entry["id"] = instance_id
+    clean_config = {k: v for k, v in config.items() if k != "priority"}
 
     # Determine source
     effective_sources = get_effective_provider_sources(settings)
     source = effective_sources.get(module_id)
-    if source:
-        provider_entry["source"] = source
 
-    # Save full definition to global settings; if `scope` is project/local,
-    # also write a priority-selection stub to that folder scope.
+    # Save full definition to global settings; compute priority strictly from
+    # global_providers (never folder-merged priorities) so adding a provider
+    # inside a folder never displaces the user's global default.
     with settings._scope_lock("global"):
         global_settings = settings._read_scope("global")
-        global_providers = (global_settings.get("config") or {}).get("providers", [])
-        if not isinstance(global_providers, list):
-            global_providers = []
+        global_cfg = global_settings.get("config")
+        raw_providers = (
+            global_cfg.get("providers", []) if isinstance(global_cfg, dict) else []
+        )
+        global_providers = (
+            [p for p in raw_providers if isinstance(p, dict)]
+            if isinstance(raw_providers, list)
+            else []
+        )
 
         if instance_id and _id_collides(global_providers, instance_id):
             console.print(
@@ -1674,21 +1730,54 @@ def _manage_add_provider(settings: AppSettings, scope: Scope = "global") -> None
             return
 
         if instance_id:
+            entry_config = {
+                **clean_config,
+                "priority": _next_global_priority(global_providers),
+            }
+            provider_entry: dict[str, Any] = {
+                "module": module_id,
+                "id": instance_id,
+                "config": entry_config,
+            }
+            if source:
+                provider_entry["source"] = source
             global_providers.append(provider_entry)
         else:
-            old_entry = next(
-                (p for p in global_providers if p.get("module") == module_id), None
+            old_idx = next(
+                (
+                    i
+                    for i, p in enumerate(global_providers)
+                    if not p.get("id") and p.get("module") == module_id
+                ),
+                None,
             )
+            old_entry = global_providers[old_idx] if old_idx is not None else None
             if old_entry is not None:
-                provider_entry["config"] = _preserve_reserved_keys(
-                    old_entry.get("config"), provider_entry["config"]
+                merged_cfg = _preserve_reserved_keys(
+                    old_entry.get("config"), clean_config
                 )
-            global_providers = [
-                p for p in global_providers if p.get("module") != module_id
-            ]
-            global_providers.append(provider_entry)
+                entry_config = _merge_edited_global_config(
+                    merged_cfg, old_entry, global_providers
+                )
+            else:
+                entry_config = {
+                    **clean_config,
+                    "priority": _next_global_priority(global_providers),
+                }
+            provider_entry = {
+                "module": module_id,
+                "config": entry_config,
+            }
+            if source:
+                provider_entry["source"] = source
+            if old_idx is not None:
+                global_providers[old_idx] = provider_entry
+            else:
+                global_providers.append(provider_entry)
 
-        global_settings.setdefault("config", {})["providers"] = global_providers
+        if not isinstance(global_settings.get("config"), dict):
+            global_settings["config"] = {}
+        global_settings["config"]["providers"] = global_providers
         settings._write_scope("global", global_settings)
 
     if scope != "global":
@@ -1769,51 +1858,50 @@ def _manage_edit_provider(
         existing_config if isinstance(existing_config, dict) else None, new_config
     )
 
-    priority = (
-        existing_config.get("priority", 1) if isinstance(existing_config, dict) else 1
-    )
-    new_config_with_priority = {**new_config, "priority": priority}
-
-    updated_entry: dict[str, Any] = {
-        "module": module_id,
-        "config": new_config_with_priority,
-    }
-    if entry.get("id"):
-        updated_entry["id"] = entry["id"]
-    if entry.get("source"):
-        updated_entry["source"] = entry["source"]
-
     # Update in global settings by matching the selected profile's stable
     # identity (never re-resolving by display name against global priorities,
-    # which can redirect an edit onto a sibling profile of the same module).
-    global_providers = settings.get_scope_provider_overrides("global")
-    target_entry = _find_global_target_entry(global_providers, entry)
+    # which can redirect an edit onto a sibling profile of the same module) and
+    # preserving the profile's stored global priority verbatim (including when
+    # absent) so a folder's effective priority never leaks into global settings.
+    with settings._scope_lock("global"):
+        global_settings = settings._read_scope("global")
+        global_cfg = global_settings.get("config")
+        raw_providers = (
+            global_cfg.get("providers", []) if isinstance(global_cfg, dict) else []
+        )
+        global_providers = (
+            [p for p in raw_providers if isinstance(p, dict)]
+            if isinstance(raw_providers, list)
+            else []
+        )
+        target_entry = _find_global_target_entry(global_providers, entry)
 
-    if target_entry is not None and isinstance(target_entry.get("config"), dict):
-        updated_entry = {
-            **updated_entry,
-            "config": {
-                **updated_entry["config"],
-                "priority": target_entry["config"].get("priority", priority),
-            },
+        updated_entry: dict[str, Any] = {
+            "module": module_id,
+            "config": _merge_edited_global_config(
+                new_config, target_entry, global_providers
+            ),
         }
+        if entry.get("id"):
+            updated_entry["id"] = entry["id"]
+        if entry.get("source"):
+            updated_entry["source"] = entry["source"]
 
-    new_list = []
-    replaced = False
-    for p in global_providers:
-        if not replaced and target_entry is not None and p is target_entry:
+        new_list = []
+        replaced = False
+        for p in global_providers:
+            if not replaced and target_entry is not None and p is target_entry:
+                new_list.append(updated_entry)
+                replaced = True
+            else:
+                new_list.append(p)
+        if not replaced:
             new_list.append(updated_entry)
-            replaced = True
-        else:
-            new_list.append(p)
-    if not replaced:
-        new_list.append(updated_entry)
 
-    global_settings = settings._read_scope("global")
-    if "config" not in global_settings:
-        global_settings["config"] = {}
-    global_settings["config"]["providers"] = new_list
-    settings._write_scope("global", global_settings)
+        if not isinstance(global_settings.get("config"), dict):
+            global_settings["config"] = {}
+        global_settings["config"]["providers"] = new_list
+        settings._write_scope("global", global_settings)
 
     if scope != "global":
         settings.select_provider_priority(
@@ -1908,14 +1996,15 @@ def _manage_reorder_providers(
     reordered = []
     for priority, num in enumerate(new_order, 1):
         entry = dict(providers[num - 1])  # shallow copy
-        config = dict(entry.get("config", {}))
+        raw_cfg = entry.get("config")
+        config = dict(raw_cfg) if isinstance(raw_cfg, dict) else {}
         config["priority"] = priority
         entry["config"] = config
         reordered.append(entry)
 
     if scope == "global":
         scope_settings = settings._read_scope("global")
-        if "config" not in scope_settings:
+        if not isinstance(scope_settings.get("config"), dict):
             scope_settings["config"] = {}
         scope_settings["config"]["providers"] = reordered
         settings._write_scope("global", scope_settings)

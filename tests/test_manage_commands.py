@@ -489,12 +489,12 @@ class TestProviderManage:
             {"default_model": "claude-sonnet-4-6"},
             priority=1,
         )
-        # Override it in local scope
+        # Select it in local scope (priority-only selection per folder trust policy)
         local_settings = settings._read_scope("local")
         local_settings.setdefault("config", {})["providers"] = [
             {
                 "module": "provider-anthropic",
-                "config": {"default_model": "claude-haiku-4-5", "priority": 1},
+                "config": {"priority": 0},
             }
         ]
         settings._write_scope("local", local_settings)

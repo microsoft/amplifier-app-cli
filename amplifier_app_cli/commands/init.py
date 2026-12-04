@@ -465,14 +465,13 @@ def init_dashboard_loop(settings: AppSettings, scope: Scope = "global") -> None:
         if not providers:
             console.print("  [yellow]No providers configured.[/yellow]\n")
         else:
-            # Build source map: which scope contributed each provider
-            source_map: dict[str, str] = {}
-            for check_scope in ("local", "project", "global"):
-                scope_providers = settings.get_scope_provider_overrides(check_scope)  # type: ignore[arg-type]
-                for p in scope_providers:
-                    key = _provider_key(p)
-                    if key and key not in source_map:
-                        source_map[key] = check_scope
+            from .provider import (
+                _build_trusted_provider_source_map,
+                _effective_priority,
+            )
+
+            # Build source map matching trusted runtime rules
+            source_map = _build_trusted_provider_source_map(settings)
 
             table = Table(title="Providers")
             table.add_column("Name/ID", style="cyan")
@@ -481,11 +480,7 @@ def init_dashboard_loop(settings: AppSettings, scope: Scope = "global") -> None:
             table.add_column("Source", style="dim")
 
             # Find min priority for star marker
-            priorities = []
-            for p in providers:
-                config = p.get("config", {})
-                pri = config.get("priority", 100) if isinstance(config, dict) else 100
-                priorities.append(pri)
+            priorities = [_effective_priority(p) for p in providers]
             min_priority = min(priorities) if priorities else 0
 
             for p in providers:
@@ -497,7 +492,7 @@ def init_dashboard_loop(settings: AppSettings, scope: Scope = "global") -> None:
                     if isinstance(config, dict)
                     else "-"
                 )
-                pri = config.get("priority", 100) if isinstance(config, dict) else 100
+                pri = _effective_priority(p)
 
                 is_primary = pri == min_priority
                 name_col = f"★ {display}" if is_primary else f"  {display}"

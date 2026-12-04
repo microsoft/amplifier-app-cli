@@ -2973,7 +2973,7 @@ class CommandProcessor:
         settings = AppSettings().with_session(session_id, project_slug)
 
         if subcommand == "list":
-            paths = settings.get_allowed_write_paths()
+            paths = settings.get_allowed_write_paths(trusted_only=True)
             if not paths:
                 lines = ["No allowed directories configured."]
             else:

@@ -352,7 +352,7 @@ def test_cleanup_timeout_defaults_to_thirty_seconds():
 
 def test_cleanup_timeout_reads_env_then_settings():
     settings = MagicMock()
-    settings.get_merged_settings = MagicMock(
+    settings.get_trusted_settings = MagicMock(
         return_value={"tool": {"cleanup_timeout_seconds": 7}}
     )
 

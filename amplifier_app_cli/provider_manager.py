@@ -118,7 +118,10 @@ def resolve_provider_entry(
 
     def _priority(p: dict[str, Any]) -> int:
         config = p.get("config", {})
-        return config.get("priority", 100) if isinstance(config, dict) else 100
+        if not isinstance(config, dict):
+            return 100
+        pri = config.get("priority", 100)
+        return pri if isinstance(pri, int) and not isinstance(pri, bool) else 100
 
     return min(matches, key=_priority)
 
@@ -162,7 +165,9 @@ class ProviderManager:
                 and get_merged_settings() — duck-typed for backward compat.
         """
         self.config = config or AppSettings()
-        self._settings = AppSettings()
+        self._settings = (
+            config if isinstance(config, AppSettings) else AppSettings()
+        )
 
     def use_provider(
         self,
@@ -201,52 +206,61 @@ class ProviderManager:
         else:
             # "Define in global, select in project/local":
             # Save the full provider definition in global without displacing an
-            # existing global default, then write a priority-selection stub to scope.
-            global_providers = self._settings.get_scope_provider_overrides("global")
-            existing_global = next(
-                (
-                    p
-                    for p in global_providers
-                    if isinstance(p, dict)
-                    and p.get("module") == provider_id
-                    and not p.get("id")
-                ),
-                None,
-            )
-            if not global_providers:
-                global_priority = 1
-            elif existing_global is not None and isinstance(
-                existing_global.get("config"), dict
-            ):
-                global_priority = existing_global["config"].get("priority", 1)
-            else:
-                max_pri = max(
-                    (
-                        p.get("config", {}).get("priority", 1)
-                        for p in global_providers
-                        if isinstance(p, dict) and isinstance(p.get("config"), dict)
-                    ),
-                    default=0,
-                )
-                global_priority = max_pri + 1
+            # existing global default (preserving stored priority, including
+            # when absent), then write a priority-selection stub to scope.
+            def _effective_pri(entry: dict[str, Any]) -> int:
+                cfg = entry.get("config")
+                if isinstance(cfg, dict):
+                    pri = cfg.get("priority")
+                    if isinstance(pri, int) and not isinstance(pri, bool):
+                        return pri
+                return 100
 
-            provider_entry = {
-                "module": provider_id,
-                "config": {**config, "priority": global_priority},
-            }
-            if provider_source:
-                provider_entry["source"] = provider_source
-
+            clean_cfg = {k: v for k, v in config.items() if k != "priority"}
             with self._settings._scope_lock("global"):
                 global_settings = self._settings._read_scope("global")
-                current_list = [
-                    p
-                    for p in (global_settings.get("config") or {}).get("providers", [])
-                    if isinstance(p, dict)
-                    and not (p.get("module") == provider_id and not p.get("id"))
-                ]
-                current_list.append(provider_entry)
-                global_settings.setdefault("config", {})["providers"] = current_list
+                global_cfg = global_settings.get("config")
+                raw_providers = (
+                    global_cfg.get("providers", [])
+                    if isinstance(global_cfg, dict)
+                    else []
+                )
+                current_list = (
+                    [p for p in raw_providers if isinstance(p, dict)]
+                    if isinstance(raw_providers, list)
+                    else []
+                )
+                existing_idx = next(
+                    (
+                        i
+                        for i, p in enumerate(current_list)
+                        if p.get("module") == provider_id and not p.get("id")
+                    ),
+                    None,
+                )
+                if existing_idx is not None:
+                    existing_cfg = current_list[existing_idx].get("config")
+                    if isinstance(existing_cfg, dict) and "priority" in existing_cfg:
+                        clean_cfg["priority"] = existing_cfg["priority"]
+                elif not current_list:
+                    clean_cfg["priority"] = 1
+                else:
+                    clean_cfg["priority"] = (
+                        max((_effective_pri(p) for p in current_list), default=0) + 1
+                    )
+
+                provider_entry = {"module": provider_id, "config": clean_cfg}
+                if provider_source:
+                    provider_entry["source"] = provider_source
+
+                if existing_idx is not None:
+                    current_list[existing_idx] = provider_entry
+                else:
+                    current_list.append(provider_entry)
+
+                if not isinstance(global_settings.get("config"), dict):
+                    global_settings["config"] = {}
+                global_settings["config"]["providers"] = current_list
                 self._settings._write_scope("global", global_settings)
 
             self._settings.select_provider_priority(provider_id, scope, priority=0)
@@ -282,12 +296,18 @@ class ProviderManager:
                 "global": 3,
                 "bundle": 4,
             }
+            def _provider_priority(entry: dict[str, Any]) -> int:
+                cfg = entry.get("config")
+                if isinstance(cfg, dict):
+                    pri = cfg.get("priority")
+                    if isinstance(pri, int) and not isinstance(pri, bool):
+                        return pri
+                return 100
+
             provider = min(
                 providers,
                 key=lambda p: (
-                    p.get("config", {}).get("priority", 100)
-                    if isinstance(p.get("config"), dict)
-                    else 100,
+                    _provider_priority(p),
                     scope_rank.get(
                         self._determine_provider_source(p, trusted_only=trusted_only),
                         4,
@@ -309,7 +329,11 @@ class ProviderManager:
         return None
 
     def get_provider_config(
-        self, provider_id: str, scope: ScopeType | None = None
+        self,
+        provider_id: str,
+        scope: ScopeType | None = None,
+        *,
+        trusted_only: bool = False,
     ) -> dict[str, Any] | None:
         """Get configuration for a specific provider by module ID.
 
@@ -322,6 +346,8 @@ class ProviderManager:
             scope: Optional scope to read from. If None, reads from merged settings
                    (LOCAL > PROJECT > USER). If specified, reads from that scope only.
                    Use "global" for USER scope to find prior global configs.
+            trusted_only: When True (and scope is None), inspect trusted scopes
+                   plus pure folder priority selections only.
 
         Returns:
             Provider config dict if found, None otherwise
@@ -335,7 +361,9 @@ class ProviderManager:
             )
         else:
             # Read from merged settings (default behavior)
-            providers = self._settings.get_provider_overrides()
+            providers = self._settings.get_provider_overrides(
+                trusted_only=trusted_only
+            )
             logger.debug("get_provider_config: reading from merged settings")
 
         logger.debug(f"get_provider_config: found {len(providers)} providers")

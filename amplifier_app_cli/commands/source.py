@@ -443,8 +443,8 @@ def source_list(compact: bool, detailed: bool, fmt: str):
         amplifier source list
     """
     app_settings = AppSettings()
-    module_sources = app_settings.get_module_sources()
-    bundle_sources = app_settings.get_bundle_sources()
+    module_sources = app_settings.get_module_sources(trusted_only=True)
+    bundle_sources = app_settings.get_bundle_sources(trusted_only=True)
 
     if not module_sources and not bundle_sources:
         console.print("[yellow]No source overrides configured[/yellow]")

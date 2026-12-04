@@ -866,8 +866,8 @@ def override_group():
 @click.option(
     "--scope",
     type=click.Choice(["local", "project", "global"]),
-    default="project",
-    help="Where to save the override (default: project)",
+    default="global",
+    help="Where to save the override (default: global; folder scopes are not supported)",
 )
 def override_set(
     module_id: str, source: str | None, config: tuple[str, ...], scope: str
@@ -887,6 +887,12 @@ def override_set(
     import json
 
     from ..lib.settings import AppSettings
+
+    if scope in ("local", "project"):
+        raise click.UsageError(
+            "Module overrides can only be saved globally in "
+            "~/.amplifier/settings.yaml (omit --scope project/local or pass --scope global)."
+        )
 
     if not source and not config:
         console.print("[red]Error:[/red] Must specify --source and/or --config")
@@ -995,7 +1001,14 @@ def override_list(scope: str, compact: bool, detailed: bool, fmt: str):
     from ..lib.settings import AppSettings
 
     settings = AppSettings()
-    overrides = settings.get_module_overrides()
+    if scope == "all":
+        overrides = settings.get_module_overrides(trusted_only=True)
+    else:
+        raw_scope = settings._read_scope(cast(ScopeType, scope))
+        raw_overrides = (
+            raw_scope.get("overrides") if isinstance(raw_scope, dict) else {}
+        )
+        overrides = raw_overrides if isinstance(raw_overrides, dict) else {}
 
     if not overrides:
         console.print("[dim]No module overrides configured[/dim]")

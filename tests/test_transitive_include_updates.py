@@ -828,11 +828,11 @@ async def test_check_all_bundle_status_includes_transitive_sources(
         update_module,
         "AppSettings",
         lambda: SimpleNamespace(
-            get_app_bundles=list,
-            get_bundle_sources=dict,
-            get_module_sources=dict,
-            get_source_overrides=dict,
-            get_provider_overrides=list,
+            get_app_bundles=lambda *, trusted_only=False: [],
+            get_bundle_sources=lambda *, trusted_only=False: {},
+            get_module_sources=lambda *, trusted_only=False: {},
+            get_source_overrides=lambda *, trusted_only=False: {},
+            get_provider_overrides=lambda *, trusted_only=False: [],
         ),
     )
 

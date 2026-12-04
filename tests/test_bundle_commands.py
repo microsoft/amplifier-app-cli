@@ -36,10 +36,10 @@ class _FakeSettings:
         self.add_app_bundle = MagicMock(side_effect=self._add_app_bundle)
         self.add_bundle = MagicMock(side_effect=self._add_bundle)
 
-    def get_app_bundles(self):
+    def get_app_bundles(self, *, trusted_only: bool = False):
         return list(self.app_bundles)
 
-    def get_added_bundles(self):
+    def get_added_bundles(self, *, trusted_only: bool = False):
         return dict(self.global_settings.get("bundle", {}).get("added", {}))
 
     def _read_scope(self, scope):
@@ -219,11 +219,11 @@ async def test_global_update_checks_app_only_sources_by_exact_uri(monkeypatch):
         update_module,
         "AppSettings",
         lambda: SimpleNamespace(
-            get_app_bundles=lambda: app_uris,
-            get_bundle_sources=dict,
-            get_module_sources=dict,
-            get_source_overrides=dict,
-            get_provider_overrides=list,
+            get_app_bundles=lambda *, trusted_only=False: app_uris,
+            get_bundle_sources=lambda *, trusted_only=False: {},
+            get_module_sources=lambda *, trusted_only=False: {},
+            get_source_overrides=lambda *, trusted_only=False: {},
+            get_provider_overrides=lambda *, trusted_only=False: [],
         ),
     )
 
@@ -266,11 +266,11 @@ async def test_global_update_reports_registry_failure_and_checks_later_bundles(m
         update_module,
         "AppSettings",
         lambda: SimpleNamespace(
-            get_app_bundles=list,
-            get_bundle_sources=dict,
-            get_module_sources=dict,
-            get_source_overrides=dict,
-            get_provider_overrides=list,
+            get_app_bundles=lambda *, trusted_only=False: [],
+            get_bundle_sources=lambda *, trusted_only=False: {},
+            get_module_sources=lambda *, trusted_only=False: {},
+            get_source_overrides=lambda *, trusted_only=False: {},
+            get_provider_overrides=lambda *, trusted_only=False: [],
         ),
     )
 
@@ -309,11 +309,11 @@ async def test_global_update_reports_direct_app_check_failure_by_exact_uri(monke
         update_module,
         "AppSettings",
         lambda: SimpleNamespace(
-            get_app_bundles=lambda: [failing_uri],
-            get_bundle_sources=dict,
-            get_module_sources=dict,
-            get_source_overrides=dict,
-            get_provider_overrides=list,
+            get_app_bundles=lambda *, trusted_only=False: [failing_uri],
+            get_bundle_sources=lambda *, trusted_only=False: {},
+            get_module_sources=lambda *, trusted_only=False: {},
+            get_source_overrides=lambda *, trusted_only=False: {},
+            get_provider_overrides=lambda *, trusted_only=False: [],
         ),
     )
 
@@ -429,11 +429,11 @@ async def test_global_update_collapses_an_app_subdirectory_into_its_root_bundle(
         update_module,
         "AppSettings",
         lambda: SimpleNamespace(
-            get_app_bundles=lambda: [_FRAGMENT_URI],
-            get_bundle_sources=dict,
-            get_module_sources=dict,
-            get_source_overrides=dict,
-            get_provider_overrides=list,
+            get_app_bundles=lambda *, trusted_only=False: [_FRAGMENT_URI],
+            get_bundle_sources=lambda *, trusted_only=False: {},
+            get_module_sources=lambda *, trusted_only=False: {},
+            get_source_overrides=lambda *, trusted_only=False: {},
+            get_provider_overrides=lambda *, trusted_only=False: [],
         ),
     )
 
@@ -471,11 +471,11 @@ async def test_global_update_keeps_an_app_subdirectory_on_a_different_ref(monkey
         update_module,
         "AppSettings",
         lambda: SimpleNamespace(
-            get_app_bundles=lambda: [other_ref_uri],
-            get_bundle_sources=dict,
-            get_module_sources=dict,
-            get_source_overrides=dict,
-            get_provider_overrides=list,
+            get_app_bundles=lambda *, trusted_only=False: [other_ref_uri],
+            get_bundle_sources=lambda *, trusted_only=False: {},
+            get_module_sources=lambda *, trusted_only=False: {},
+            get_source_overrides=lambda *, trusted_only=False: {},
+            get_provider_overrides=lambda *, trusted_only=False: [],
         ),
     )
 

@@ -19,6 +19,8 @@ import importlib
 import logging
 import os
 from pathlib import Path
+from pathlib import PurePosixPath
+from pathlib import PureWindowsPath
 
 from amplifier_foundation import BundleRegistry
 from amplifier_foundation.paths.resolution import get_amplifier_home
@@ -108,6 +110,26 @@ WELL_KNOWN_BUNDLES: dict[str, dict[str, str | bool]] = {
 }
 
 
+def is_unsafe_bundle_selector(name: str) -> bool:
+    """Return True if a bundle selector looks like an absolute, rooted,
+    drive-qualified, backslash, or traversal path on POSIX or Windows."""
+    if not name or name.startswith(("/", "\\")) or "\\" in name:
+        return True
+    posix_path = PurePosixPath(name)
+    win_path = PureWindowsPath(name)
+    if (
+        posix_path.is_absolute()
+        or bool(posix_path.root)
+        or ".." in posix_path.parts
+        or win_path.is_absolute()
+        or bool(win_path.drive)
+        or bool(win_path.root)
+        or ".." in win_path.parts
+    ):
+        return True
+    return False
+
+
 def resolve_bundle_in_path(base_path: Path, name: str) -> str | None:
     """Resolve a bundle *name* to a URI within a single search path.
 
@@ -136,28 +158,48 @@ def resolve_bundle_in_path(base_path: Path, name: str) -> str | None:
         within ``base_path``.
     """
     # Handle nested names (e.g., "foundation/providers/anthropic") while
-    # blocking path traversal / absolute paths from escaping base_path.
+    # blocking path traversal / absolute / rooted / drive-qualified paths
+    # from escaping base_path on both POSIX and Windows.
+    if is_unsafe_bundle_selector(name) or ":" in name:
+        return None
     name_path = Path(name)
     if name_path.is_absolute() or ".." in name_path.parts:
         return None
+
+    base_resolved = base_path.resolve()
+
+    def _within_base(candidate: Path) -> Path | None:
+        resolved = candidate.resolve()
+        try:
+            resolved.relative_to(base_resolved)
+        except ValueError:
+            return None
+        return resolved
+
     target_dir = base_path / name_path
 
     # Directory bundle formats - return directory URI for consistency
     # with _find_packaged_bundle() which also returns directory URIs.
     if target_dir.is_dir():
-        if (target_dir / "bundle.md").exists():
-            return f"file://{target_dir.resolve()}"
-        if (target_dir / "bundle.yaml").exists():
-            return f"file://{target_dir.resolve()}"
+        if (target_dir / "bundle.md").exists() or (
+            target_dir / "bundle.yaml"
+        ).exists():
+            resolved = _within_base(target_dir)
+            if resolved is not None:
+                return f"file://{resolved}"
 
     # Single-file formats - return file URI (no directory exists).
     yaml_file = base_path / f"{name}.yaml"
     if yaml_file.exists():
-        return f"file://{yaml_file.resolve()}"
+        resolved = _within_base(yaml_file)
+        if resolved is not None:
+            return f"file://{resolved}"
 
     md_file = base_path / f"{name}.md"
     if md_file.exists():
-        return f"file://{md_file.resolve()}"
+        resolved = _within_base(md_file)
+        if resolved is not None:
+            return f"file://{resolved}"
 
     return None
 
@@ -542,11 +584,11 @@ class AppBundleDiscovery:
         for base_path in self._search_paths:
             bundles.update(self._scan_path_for_bundles(base_path))
 
-        # Add user-added bundles from settings.yaml (bundle.added)
+        # Add user-added bundles from trusted settings.yaml (bundle.added)
         from amplifier_app_cli.lib.settings import AppSettings
 
         app_settings = AppSettings()
-        added_bundles = app_settings.get_added_bundles()
+        added_bundles = app_settings.get_added_bundles(trusted_only=True)
         bundles.update(added_bundles.keys())
 
         return sorted(bundles)
@@ -660,7 +702,9 @@ class AppBundleDiscovery:
         added_bundles: dict[str, str] = {}
         try:
             app_settings = AppSettings()
-            added_bundles = app_settings.get_added_bundles()  # Returns dict {name: uri}
+            added_bundles = app_settings.get_added_bundles(
+                trusted_only=True
+            )  # Returns dict {name: uri}
 
             for name in added_bundles:
                 root_bundles.add(name)
@@ -750,11 +794,11 @@ class AppBundleDiscovery:
                 }
             )
 
-        # User-added bundles from settings.yaml (bundle.added)
+        # User-added bundles from trusted settings.yaml (bundle.added)
         from amplifier_app_cli.lib.settings import AppSettings
 
         app_settings = AppSettings()
-        added_bundles = app_settings.get_added_bundles()
+        added_bundles = app_settings.get_added_bundles(trusted_only=True)
         for name, uri in added_bundles.items():
             categories["user_added"].append(
                 {

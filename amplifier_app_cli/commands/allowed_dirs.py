@@ -55,10 +55,16 @@ def list_dirs(scope_filter: str | None):
     Shows all configured allowed_write_paths and their source scope.
     """
     settings = AppSettings()
-    paths = settings.get_allowed_write_paths()
-
-    if scope_filter:
-        paths = [(p, s) for p, s in paths if s == scope_filter]
+    if scope_filter in ("local", "project"):
+        paths = [
+            (p, f"{s} (ignored at runtime)")
+            for p, s in settings.get_allowed_write_paths(trusted_only=False)
+            if s == scope_filter
+        ]
+    else:
+        paths = settings.get_allowed_write_paths(trusted_only=True)
+        if scope_filter:
+            paths = [(p, s) for p, s in paths if s == scope_filter]
 
     if not paths:
         if scope_filter:

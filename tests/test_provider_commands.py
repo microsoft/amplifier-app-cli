@@ -1559,7 +1559,9 @@ class TestProviderModelsConfiguredInstances:
 
         assert result.exit_code == 0, result.output
         assert "The model catalog for 'unconfigured' returned no models." in result.output
-        manager.get_provider_config.assert_called_once_with("provider-unconfigured")
+        manager.get_provider_config.assert_called_once_with(
+            "provider-unconfigured", trusted_only=True
+        )
         get_models.assert_called_once()
         assert get_models.call_args.args[0] == "provider-unconfigured"
         assert get_models.call_args.kwargs["collected_config"] is None
