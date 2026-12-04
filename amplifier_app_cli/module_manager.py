@@ -185,17 +185,16 @@ class ModuleManager:
         return RemoveModuleResult(module_id=module_id, scope=scope)
 
     def get_current_modules(self) -> list[ModuleInfo]:
-        """Get currently configured modules from merged settings.
+        """Get currently configured modules from trusted settings.
 
         Returns:
             List of ModuleInfo objects
         """
-        merged = self.settings.get_merged_settings()
+        merged = self.settings.get_trusted_settings()
         modules = []
 
-        if "modules" in merged:
-            module_config = merged["modules"]
-
+        module_config = merged.get("modules")
+        if isinstance(module_config, dict):
             # Map settings keys to module types
             key_to_type = {
                 "tools": "tool",
@@ -208,8 +207,9 @@ class ModuleManager:
 
             # Collect all module types
             for settings_key, module_type in key_to_type.items():
-                if settings_key in module_config:
-                    for item in module_config[settings_key]:
+                entries = module_config.get(settings_key)
+                if isinstance(entries, list):
+                    for item in entries:
                         if isinstance(item, dict) and "module" in item:
                             modules.append(
                                 ModuleInfo(

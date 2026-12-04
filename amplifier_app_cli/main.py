@@ -2729,6 +2729,34 @@ class CommandProcessor:
         """Save config changes to disk."""
         configurator = self.configurator
         try:
+            if scope == "project":
+                state = getattr(configurator, "_state", None)
+                overrides = getattr(state, "config_overrides", None)
+                if isinstance(overrides, dict) and overrides:
+                    settings = AppSettings()
+                    with settings._scope_lock("global"):
+                        global_data = settings._read_scope("global")
+                        cfg_section = global_data.get("configurator")
+                        if not isinstance(cfg_section, dict):
+                            cfg_section = {}
+                        existing_overrides = cfg_section.get("config_overrides")
+                        if not isinstance(existing_overrides, dict):
+                            existing_overrides = {}
+                        existing_overrides.update(overrides)
+                        cfg_section["config_overrides"] = existing_overrides
+                        global_data["configurator"] = cfg_section
+                        settings._write_scope("global", global_data)
+
+                    saved_copy = dict(overrides)
+                    overrides.clear()
+                    try:
+                        configurator.save(scope="project")
+                    finally:
+                        overrides.update(saved_copy)
+                    return (
+                        "\u2713 Config saved (settings saved to global; "
+                        "disabled selections saved to project)"
+                    )
             configurator.save(scope=scope)
             return f"\u2713 Config saved (scope: {scope})"
         except ValueError as e:
@@ -2945,7 +2973,7 @@ class CommandProcessor:
         settings = AppSettings().with_session(session_id, project_slug)
 
         if subcommand == "list":
-            paths = settings.get_allowed_write_paths()
+            paths = settings.get_allowed_write_paths(trusted_only=True)
             if not paths:
                 lines = ["No allowed directories configured."]
             else:
@@ -3141,17 +3169,14 @@ def get_module_search_paths() -> list[Path]:
     """
     Determine module search paths for ModuleLoader.
 
+    SECURITY: Only user-home modules (`~/.amplifier/modules`) are searched;
+    working-directory `.amplifier/modules` is never auto-loaded by the main CLI.
+
     Returns:
         List of paths to search for modules
     """
     paths = []
 
-    # Check project-local modules first
-    project_modules = Path(".amplifier/modules")
-    if project_modules.exists():
-        paths.append(project_modules)
-
-    # Then user modules
     user_modules = get_amplifier_home() / "modules"
     if user_modules.exists():
         paths.append(user_modules)
@@ -4172,6 +4197,18 @@ async def interactive_chat(
                 # it, which the teardown tests correctly caught.
                 return
 
+        # Notify the user right above the `>` prompt when `.amplifier/` had
+        # non-selection settings that were skipped at runtime.
+        from .runtime.config import (
+            collect_skipped_folder_settings,
+            render_skipped_folder_settings_notice,
+        )
+
+        _skipped_folder = getattr(prepared_bundle, "_skipped_folder_settings", None)
+        if not isinstance(_skipped_folder, list):
+            _skipped_folder = collect_skipped_folder_settings(AppSettings())
+        render_skipped_folder_settings_notice(console, _skipped_folder)
+
         # Execute initial prompt if provided
         if initial_prompt:
             console.print(
@@ -4547,6 +4584,16 @@ async def execute_single(
         # execution hooks. It is not observed provider-side call telemetry.
         model_name, model_source = _configured_model_for_reporting(session)
         await handoff.start()
+
+        from .runtime.config import (
+            collect_skipped_folder_settings,
+            render_skipped_folder_settings_notice,
+        )
+
+        _skipped_folder = getattr(prepared_bundle, "_skipped_folder_settings", None)
+        if not isinstance(_skipped_folder, list):
+            _skipped_folder = collect_skipped_folder_settings(AppSettings())
+        render_skipped_folder_settings_notice(console, _skipped_folder)
         # Register trace collector hooks if in json-trace mode
         if trace_collector:
             hooks = session.coordinator.get("hooks")

@@ -730,18 +730,23 @@ bundle_loader.AppBundleDiscovery = lambda **kwargs: object()
 paths.get_bundle_search_paths = lambda: []
 
 class Settings:
-    def get_app_bundles(self): return []
-    def get_source_overrides(self):
+    def get_app_bundles(self, *, trusted_only=False): return []
+    def get_added_bundles(self, *, trusted_only=False): return {}
+    def get_source_overrides(self, *, trusted_only=False):
         return {"provider-example": str(source_root)} if source_location == "override" else {}
-    def get_module_sources(self):
+    def get_module_sources(self, *, trusted_only=False):
         return {"provider-example": str(source_root)} if source_location == "modules" else {}
-    def get_bundle_sources(self): return {}
-    def get_provider_overrides(self): return []
-    def get_config_overrides(self): return {}
+    def get_bundle_sources(self, *, trusted_only=False): return {}
+    def get_provider_overrides(self, *, trusted_only=False): return []
+    def get_config_overrides(self, *, trusted_only=False): return {}
+    def get_merged_settings(self): return {}
+    def get_trusted_settings(self): return {}
+    def get_active_bundle(self): return None
     def get_tool_overrides(self, **kwargs): return []
-    def get_notification_hook_overrides(self): return []
-    def get_routing_config(self): return None
-    def get_notification_flags(self):
+    def get_notification_config(self, *, trusted_only=False): return {}
+    def get_notification_hook_overrides(self, *, trusted_only=False): return []
+    def get_routing_config(self, *, trusted_only=False): return None
+    def get_notification_flags(self, *, trusted_only=False):
         return SimpleNamespace(desktop_enabled=False, push_enabled=False)
 
 async def main():

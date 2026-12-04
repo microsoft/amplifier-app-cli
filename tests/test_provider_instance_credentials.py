@@ -224,7 +224,7 @@ class TestBug2ScopeThreading:
     def test_provider_add_scope_option_writes_to_project_scope(
         self, tmp_path, monkeypatch
     ):
-        """`provider add --scope project` must write to project scope, not global."""
+        """`provider add --scope project` defines in global and selects in project."""
         monkeypatch.setattr(Path, "home", lambda: tmp_path)
         settings = _make_settings(tmp_path)
 
@@ -256,16 +256,20 @@ class TestBug2ScopeThreading:
             result = runner.invoke(provider, ["add", "anthropic", "--scope", "project"])
 
         assert result.exit_code == 0, f"Output: {result.output}"
-        assert "saved to project settings" in result.output.lower()
+        normalized_out = " ".join(result.output.lower().split())
+        assert "saved to global settings" in normalized_out
+        assert "selected in project settings" in normalized_out
 
-        project_providers = settings.get_scope_provider_overrides("project")
-        assert len(project_providers) == 1
         global_providers = settings.get_scope_provider_overrides("global")
-        assert len(global_providers) == 0
+        assert len(global_providers) == 1
+        assert global_providers[0]["config"]["default_model"] == "claude-sonnet-4-6"
+        project_providers = settings.get_scope_provider_overrides("project")
+        assert project_providers == [
+            {"module": "provider-anthropic", "config": {"priority": 0}}
+        ]
 
     def test_manage_add_provider_respects_current_scope(self, tmp_path, monkeypatch):
-        """`_manage_add_provider` must write to the scope it's given, not
-        hardcode 'global' (Bug 2)."""
+        """`_manage_add_provider` defines in global and writes a selection stub to `scope`."""
         monkeypatch.setattr(Path, "home", lambda: tmp_path)
         from amplifier_app_cli.commands.provider import _manage_add_provider
 
@@ -294,8 +298,12 @@ class TestBug2ScopeThreading:
             ):
                 _manage_add_provider(settings, scope="local")
 
-        assert len(settings.get_scope_provider_overrides("local")) == 1
-        assert len(settings.get_scope_provider_overrides("global")) == 0
+        assert settings.get_scope_provider_overrides("local") == [
+            {"module": "provider-anthropic", "config": {"priority": 0}}
+        ]
+        global_providers = settings.get_scope_provider_overrides("global")
+        assert len(global_providers) == 1
+        assert global_providers[0]["config"]["default_model"] == "claude-sonnet-4-6"
 
     def test_provider_manage_loop_passes_current_scope_to_add(self, tmp_path):
         """The dashboard's [a] action must forward current_scope, not
@@ -327,7 +335,14 @@ class TestClaimedEnvVars:
     def test_claimed_env_vars_collects_placeholders_across_scopes(self, tmp_path):
         from amplifier_app_cli.provider_config_utils import _claimed_env_vars
 
-        settings = _make_settings(tmp_path)
+        settings = AppSettings(
+            SettingsPaths(
+                global_settings=tmp_path / "global.yaml",
+                project_settings=tmp_path / "project.yaml",
+                local_settings=tmp_path / "local.yaml",
+                session_settings=tmp_path / "session.yaml",
+            )
+        )
         _seed_provider(
             settings,
             "provider-anthropic",
@@ -339,12 +354,20 @@ class TestClaimedEnvVars:
             settings,
             "provider-openai",
             {"api_key": "${OPENAI_API_KEY}"},
+            scope="session",
+        )
+        # Untrusted project scope must NOT claim credentials
+        _seed_provider(
+            settings,
+            "provider-ollama",
+            {"api_key": "${UNTRUSTED_FOLDER_KEY}"},
             scope="project",
         )
 
         claimed = _claimed_env_vars(settings)
         assert "ANTHROPIC_API_KEY" in claimed
         assert "OPENAI_API_KEY" in claimed
+        assert "UNTRUSTED_FOLDER_KEY" not in claimed
 
     def test_claimed_env_vars_tolerates_literal_values(self, tmp_path, monkeypatch):
         """A literal (non-placeholder) config value claims nothing BY
@@ -388,14 +411,22 @@ class TestClaimedEnvVars:
         assert claimed == set()
 
     def test_claimed_env_vars_raises_on_corrupt_scope_file(self, tmp_path):
-        """A syntactically-corrupt (non-empty) scope file must raise, not
-        silently under-count (design §5.4.1, §9)."""
+        """A syntactically-corrupt (non-empty) trusted scope file must raise, not
+        silently under-count (design §5.4.1, §9), while corrupt untrusted folder
+        files must not break global provider setup."""
         from amplifier_app_cli.provider_config_utils import _claimed_env_vars
 
         settings = _make_settings(tmp_path)
         project_path = settings._get_scope_path("project")
         project_path.parent.mkdir(parents=True, exist_ok=True)
         project_path.write_text("providers: [unclosed: [\n", encoding="utf-8")
+
+        # Corrupt untrusted project file is ignored (cannot DoS global setup)
+        _claimed_env_vars(settings)
+
+        global_path = settings._get_scope_path("global")
+        global_path.parent.mkdir(parents=True, exist_ok=True)
+        global_path.write_text("providers: [unclosed: [\n", encoding="utf-8")
 
         with pytest.raises(Exception):
             _claimed_env_vars(settings)

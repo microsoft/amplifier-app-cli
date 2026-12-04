@@ -145,6 +145,7 @@ def _resolve_config_interruptibly(
     bundle_name: str | None,
     app_settings: AppSettings,
     console: Any,
+    explicit_bundle: bool = False,
 ) -> tuple[dict[str, Any], Any]:
     """Wrap resolve_config() with a scoped SIGINT handler and a clean
     cancellation message (GAP-027).
@@ -220,10 +221,14 @@ def _resolve_config_interruptibly(
 
     with _scoped_sigint_handler(_bundle_prep_sigint_handler):
         try:
+            extra: dict[str, Any] = (
+                {"explicit_bundle": True} if explicit_bundle else {}
+            )
             return resolve_config(
                 bundle_name=bundle_name,
                 app_settings=app_settings,
                 console=console,
+                **extra,
             )
         except KeyboardInterrupt:
             console.print("[red]Bundle preparation cancelled.[/red]")
@@ -364,11 +369,10 @@ def register_run_command(
         config_manager = create_config_manager()
 
         # Check for active bundle from settings (via 'amplifier bundle use')
-        # CLI --bundle flag takes precedence over settings
+        # CLI --bundle flag (or user-owned resumed session metadata) takes precedence over settings
+        explicit_bundle = bool(bundle)
         if not bundle:
-            bundle_settings = config_manager.get_merged_settings().get("bundle", {})
-            if isinstance(bundle_settings, dict):
-                bundle = bundle_settings.get("active")
+            bundle = config_manager.get_active_bundle()
 
         # Apply CLI policy only when no explicit or saved bundle is configured
         if not bundle:
@@ -402,9 +406,10 @@ def register_run_command(
                 bundle_name=bundle,
                 app_settings=app_settings,
                 console=console,
+                explicit_bundle=explicit_bundle,
             )
-        except FileNotFoundError as exc:
-            # Bundle not found - display error gracefully without traceback
+        except (FileNotFoundError, PermissionError) as exc:
+            # Bundle not found or blocked by trust policy - display error gracefully
             console.print(f"[red]Error:[/red] {escape_markup(exc)}")
             sys.exit(1)
         except BundleValidationError as exc:
@@ -513,6 +518,13 @@ def register_run_command(
                         entry_copy["config"]["default_model"] = model
                     if max_tokens:
                         entry_copy["config"]["max_tokens"] = max_tokens
+                elif (
+                    isinstance(entry_copy["config"].get("priority"), int)
+                    and not isinstance(entry_copy["config"].get("priority"), bool)
+                    and entry_copy["config"]["priority"] <= 0
+                ):
+                    # Ensure explicit -p strictly beats any folder-selected priority 0
+                    entry_copy["config"]["priority"] = 1
 
                 updated_providers.append(entry_copy)
 

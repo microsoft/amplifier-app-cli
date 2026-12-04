@@ -183,6 +183,7 @@ def _prepare_resume_context(
         console=console,
         session_id=session_id,
         project_slug=project_slug,
+        explicit_bundle=bool(bundle_override or saved_bundle),
     )
 
     search_paths = get_module_search_paths()

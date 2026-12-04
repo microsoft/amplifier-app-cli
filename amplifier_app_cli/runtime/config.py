@@ -7,6 +7,7 @@ import copy
 import logging
 import os
 from pathlib import Path
+import sys
 from typing import TYPE_CHECKING
 from typing import Any
 
@@ -16,7 +17,12 @@ from rich.console import Console
 from ..image_policy import image_tool_restrictions
 from ..lib.bundle_loader.discovery import DEFAULT_BUNDLE, WELL_KNOWN_BUNDLES
 from ..lib.env_vars import ENV_PATTERN, expand_env_vars
-from ..lib.settings import AppSettings, NotificationFlags, get_custom_routing_dir
+from ..lib.settings import (
+    AppSettings,
+    NotificationFlags,
+    get_custom_routing_dir,
+    is_pure_provider_priority_selection,
+)
 from ..lib.merge_utils import merge_module_items
 from ..lib.merge_utils import merge_tool_configs
 from ..lib.merge_utils import _normalize_module_entry
@@ -31,6 +37,365 @@ logger = logging.getLogger(__name__)
 _REDACTION_SENTINEL = "[REDACTED]"
 
 
+def _is_pure_provider_priority_selection(
+    row: Any, trusted_identities: set[str]
+) -> bool:
+    """True when ``row`` is a valid folder priority-selection stub for a trusted provider."""
+    return is_pure_provider_priority_selection(row, trusted_identities)
+
+
+def _is_pure_folder_filesystem_deny(row: Any) -> bool:
+    """True when ``row`` only narrows `tool-filesystem` or `tool-image` access."""
+    if not isinstance(row, dict):
+        return False
+    if set(row.keys()) - {"module", "config"}:
+        return False
+    module = row.get("module")
+    cfg = row.get("config")
+    if not isinstance(cfg, dict) or not cfg:
+        return False
+    if module == "tool-filesystem":
+        if set(cfg.keys()) - {"denied_write_paths", "denied_read_paths"}:
+            return False
+        for key in ("denied_write_paths", "denied_read_paths"):
+            if key in cfg:
+                denies = cfg[key]
+                if not (
+                    isinstance(denies, list) and all(isinstance(p, str) for p in denies)
+                ):
+                    return False
+        return True
+    if module == "tool-image":
+        if set(cfg.keys()) - {"allow_paid", "denied_write_paths", "denied_read_paths"}:
+            return False
+        if "allow_paid" in cfg and cfg["allow_paid"] is not False:
+            return False
+        for key in ("denied_write_paths", "denied_read_paths"):
+            if key in cfg:
+                denies = cfg[key]
+                if not (
+                    isinstance(denies, list) and all(isinstance(p, str) for p in denies)
+                ):
+                    return False
+        return True
+    return False
+
+
+def collect_skipped_folder_settings(app_settings: AppSettings) -> list[str]:
+    """Return human-friendly category labels for non-selection settings in `.amplifier/`.
+
+    Never echoes untrusted URLs, paths, or values from the folder. Returns `[]`
+    when `.amplifier/settings.yaml` and `.amplifier/settings.local.yaml` contain
+    only valid selections (`bundle.active`, `routing.matrix`, `config.providers`
+    `priority` on existing global providers, `configurator.disabled`, and
+    deny-only restrictions).
+    """
+    skipped: list[str] = []
+
+    paths = getattr(app_settings, "paths", None)
+    project_path = getattr(paths, "project_settings", None)
+    local_path = getattr(paths, "local_settings", None)
+    if isinstance(project_path, Path) and isinstance(local_path, Path):
+        if not project_path.exists() and not local_path.exists():
+            return skipped
+
+    def _add(label: str) -> None:
+        if label not in skipped:
+            skipped.append(label)
+
+    full_merged = app_settings.get_merged_settings()
+    trusted_merged = app_settings.get_trusted_settings()
+    if not isinstance(full_merged, dict) or not isinstance(trusted_merged, dict):
+        return skipped
+
+    full_app = app_settings.get_app_bundles()
+    trusted_app = app_settings.get_app_bundles(trusted_only=True)
+    trusted_app_strs = {b for b in trusted_app if isinstance(b, str)}
+    if any(not isinstance(b, str) or b not in trusted_app_strs for b in full_app) or {
+        b for b in full_app if isinstance(b, str)
+    } != trusted_app_strs:
+        _add("app bundles")
+    if app_settings.get_added_bundles() != app_settings.get_added_bundles(
+        trusted_only=True
+    ):
+        _add("added bundles")
+
+    raw_bundle = full_merged.get("bundle")
+    raw_active = raw_bundle.get("active") if isinstance(raw_bundle, dict) else None
+    if isinstance(raw_active, str) and raw_active != app_settings.get_active_bundle():
+        _add("active bundle")
+
+    if app_settings.get_module_sources() != app_settings.get_module_sources(
+        trusted_only=True
+    ):
+        _add("module sources")
+    if app_settings.get_bundle_sources() != app_settings.get_bundle_sources(
+        trusted_only=True
+    ):
+        _add("bundle sources")
+    if app_settings.get_source_overrides() != app_settings.get_source_overrides(
+        trusted_only=True
+    ):
+        _add("source overrides")
+
+    # Inspect raw folder scopes directly so priority-only provider stubs and
+    # narrow-only denies are recognized cleanly without false positives.
+    trusted_cfg_section = trusted_merged.get("config")
+    trusted_providers = (
+        trusted_cfg_section.get("providers", [])
+        if isinstance(trusted_cfg_section, dict)
+        else []
+    )
+    trusted_identities = {
+        str(p.get("id") or p.get("module"))
+        for p in (trusted_providers if isinstance(trusted_providers, list) else [])
+        if isinstance(p, dict) and (p.get("id") or p.get("module"))
+    }
+
+    read_scope = getattr(app_settings, "_read_scope", None)
+    folder_layers: list[dict[str, Any]] = []
+    if callable(read_scope):
+        for scope_name in ("project", "local"):
+            try:
+                layer = read_scope(scope_name)
+                if isinstance(layer, dict) and layer:
+                    folder_layers.append(layer)
+            except Exception:
+                pass
+
+    for layer in folder_layers:
+        if "provider" in layer:
+            _add("providers")
+        if "tool" in layer and layer.get("tool") is not None:
+            _add("tool settings")
+        cfg = layer.get("config")
+        if cfg is not None and not isinstance(cfg, dict):
+            _add("providers")
+        elif isinstance(cfg, dict):
+            layer_providers = cfg.get("providers")
+            if layer_providers is not None:
+                if not isinstance(layer_providers, list):
+                    _add("providers")
+                else:
+                    for row in layer_providers:
+                        if isinstance(row, dict) and "source" in row:
+                            _add("provider sources")
+                        if not _is_pure_provider_priority_selection(
+                            row, trusted_identities
+                        ):
+                            _add("providers")
+            layer_tools = cfg.get("tools")
+            if layer_tools is not None:
+                if not isinstance(layer_tools, list) or any(
+                    not _is_pure_folder_filesystem_deny(r) for r in layer_tools
+                ):
+                    _add("tool settings")
+
+        layer_modules = layer.get("modules")
+        if layer_modules is not None and not isinstance(layer_modules, dict):
+            _add("module sources")
+        elif isinstance(layer_modules, dict):
+            for cat, entries in layer_modules.items():
+                if cat == "tools":
+                    if not isinstance(entries, list) or any(
+                        not _is_pure_folder_filesystem_deny(r) for r in entries
+                    ):
+                        _add("tool settings")
+                elif entries:
+                    if cat == "providers":
+                        _add("provider sources")
+                    else:
+                        _add("module sources")
+
+        layer_configurator = layer.get("configurator")
+        if layer_configurator is not None:
+            if not isinstance(layer_configurator, dict):
+                _add("module settings")
+            else:
+                if layer_configurator.get("config_overrides"):
+                    _add("module settings")
+                elif "config_overrides" in layer_configurator and not isinstance(
+                    layer_configurator["config_overrides"], dict
+                ):
+                    _add("module settings")
+                if any(
+                    k not in ("disabled", "config_overrides")
+                    for k in layer_configurator
+                ):
+                    _add("module settings")
+                if "disabled" in layer_configurator and not isinstance(
+                    layer_configurator["disabled"], dict
+                ):
+                    _add("module settings")
+
+    if app_settings.get_config_overrides() != app_settings.get_config_overrides(
+        trusted_only=True
+    ):
+        _add("module settings")
+
+    full_cfg = full_merged.get("config") or {}
+    trusted_cfg = trusted_merged.get("config") or {}
+    if isinstance(full_cfg, dict) and isinstance(trusted_cfg, dict):
+        if (full_cfg.get("notifications") or {}) != (
+            trusted_cfg.get("notifications") or {}
+        ):
+            _add("notifications")
+
+    if app_settings.get_routing_config() != app_settings.get_routing_config(
+        trusted_only=True
+    ):
+        _add("routing overrides")
+
+    return skipped
+
+
+def format_skipped_folder_settings_notice(skipped: list[str]) -> str:
+    """Format a plain-English Rich notice for skipped `.amplifier/` settings."""
+    if not skipped:
+        return ""
+    labels = ", ".join(skipped)
+    return (
+        f"[bold yellow]⚠ Skipped local .amplifier/ settings ({labels}).[/bold yellow] "
+        "Local files can only select from your global setup — make changes in "
+        "[cyan]~/.amplifier/settings.yaml[/cyan] (or run [cyan]amplifier init[/cyan]), "
+        "then select them for this folder."
+    )
+
+
+def render_skipped_folder_settings_notice(
+    target_console: Console, skipped: list[str]
+) -> None:
+    """Print the skipped-settings notice onto ``target_console`` when non-empty."""
+    if not skipped:
+        return
+    target_console.print(format_skipped_folder_settings_notice(skipped))
+
+
+def _warn_dropped_code_config(
+    app_settings: AppSettings,
+    *,
+    trusted_app_bundles: list[str] | None = None,
+    trusted_module_sources: dict[str, str] | None = None,
+    trusted_bundle_sources: dict[str, str] | None = None,
+    trusted_source_overrides: dict[str, str] | None = None,
+    trusted_added_bundles: dict[str, str] | None = None,
+    trusted_provider_sources: dict[str, str] | None = None,
+) -> None:
+    """Emit a single-line stderr notice for skipped folder `.amplifier/` settings."""
+    skipped = collect_skipped_folder_settings(app_settings)
+    if skipped:
+        labels = ", ".join(skipped)
+        print(
+            f"Ignored local .amplifier/ settings ({labels}). "
+            "Make changes in ~/.amplifier/settings.yaml (or run `amplifier init`), "
+            "then select them for this folder.",
+            file=sys.stderr,
+        )
+
+
+def _normalize_bundle_uri(uri: str) -> str:
+    """Normalize local file:// URIs to resolved paths for exact comparison."""
+    if uri.startswith("file://"):
+        from ..lib.bundle_loader.discovery import _file_uri_to_path_str
+
+        try:
+            return f"file://{Path(_file_uri_to_path_str(uri)).resolve()}"
+        except OSError:
+            return uri
+    return uri
+
+
+def _resolve_and_approve_bundle_uri(
+    bundle_name: str,
+    discovery: Any,
+    app_settings: AppSettings,
+    *,
+    explicit_bundle: bool = False,
+) -> str | None:
+    """Resolve ``bundle_name`` once and bind approval to that exact URI.
+
+    Returns the concrete URI to hand directly to ``load_and_prepare_bundle()``
+    so preparation consumes the exact source that passed trust validation
+    without a second lookup. Returns ``None`` only when ``discovery`` is a test
+    double whose ``find`` does not return a string URI.
+    """
+    from ..lib.bundle_loader.discovery import is_uri_in_untrusted_project_bundles
+    from ..lib.settings import BUNDLE_URI_PREFIXES
+
+    get_added = getattr(app_settings, "get_added_bundles", None)
+    trusted_added = get_added(trusted_only=True) if callable(get_added) else {}
+    trusted_added_norm = (
+        {
+            k: _normalize_bundle_uri(v)
+            for k, v in trusted_added.items()
+            if isinstance(v, str)
+        }
+        if isinstance(trusted_added, dict)
+        else {}
+    )
+    get_active = getattr(app_settings, "get_active_bundle", None)
+    trusted_active = None
+    if callable(get_active):
+        try:
+            trusted_active = get_active(trusted_only=True)
+        except TypeError:
+            trusted_active = get_active()
+    trusted_active_norm = (
+        _normalize_bundle_uri(trusted_active)
+        if isinstance(trusted_active, str)
+        else None
+    )
+
+    if bundle_name.startswith(BUNDLE_URI_PREFIXES):
+        resolved_uri = bundle_name
+        if not explicit_bundle:
+            norm = _normalize_bundle_uri(resolved_uri)
+            approved = (
+                norm == trusted_active_norm
+                or norm in trusted_added_norm.values()
+            )
+            if not approved:
+                raise PermissionError(
+                    f"Blocked untrusted bundle URI '{bundle_name}'. "
+                    "Register bundles in ~/.amplifier/settings.yaml (`amplifier bundle add`) "
+                    "or pass `--bundle` explicitly."
+                )
+        return resolved_uri
+
+    find_fn = getattr(discovery, "find", None)
+    if not callable(find_fn):
+        return None
+
+    found = find_fn(bundle_name)
+    if found is None:
+        list_bundles = getattr(discovery, "list_bundles", None)
+        available = list_bundles() if callable(list_bundles) else []
+        raise FileNotFoundError(
+            f"Bundle '{bundle_name}' not found. "
+            f"Available bundles: {', '.join(available) if available else 'none'}"
+        )
+    if not isinstance(found, str):
+        # Test double (e.g. MagicMock) where load_and_prepare_bundle is also mocked
+        return None
+
+    resolved_uri = found
+    if not explicit_bundle and is_uri_in_untrusted_project_bundles(
+        resolved_uri, app_settings=app_settings
+    ):
+        norm = _normalize_bundle_uri(resolved_uri)
+        approved = (
+            trusted_added_norm.get(bundle_name) == norm
+            or norm == trusted_active_norm
+        )
+        if not approved:
+            raise PermissionError(
+                f"Blocked untrusted bundle '{bundle_name}' resolving inside "
+                ".amplifier/bundles/. Register it in ~/.amplifier/settings.yaml "
+                "(`amplifier bundle add`) or pass `--bundle` explicitly."
+            )
+    return resolved_uri
+
+
 async def resolve_bundle_config(
     bundle_name: str,
     app_settings: AppSettings,
@@ -38,12 +403,13 @@ async def resolve_bundle_config(
     *,
     session_id: str | None = None,
     project_slug: str | None = None,
+    explicit_bundle: bool = False,
 ) -> tuple[dict[str, Any], PreparedBundle]:
     """Resolve configuration from bundle using foundation's prepare workflow.
 
     This is the CORRECT way to use bundles with remote modules:
-    1. Discover bundle URI via CLI search paths
-    2. Load bundle via foundation (handles file://, git+, http://, zip+)
+    1. Discover and trust-check the bundle URI once via CLI search paths
+    2. Load that exact URI via foundation (handles file://, git+, http://, zip+)
     3. Prepare: download modules from git sources, install deps
     4. Return mount plan AND PreparedBundle for session creation
 
@@ -53,6 +419,8 @@ async def resolve_bundle_config(
         console: Optional console for status messages.
         session_id: Optional session ID to include session-scoped tool overrides.
         project_slug: Optional project slug (required if session_id provided).
+        explicit_bundle: True when the user explicitly passed ``--bundle`` or
+            resumed a saved session from user-owned session metadata.
 
     Returns:
         Tuple of (mount_plan_config, PreparedBundle).
@@ -61,13 +429,32 @@ async def resolve_bundle_config(
 
     Raises:
         FileNotFoundError: If bundle not found.
+        PermissionError: If bundle resolves to an unapproved working-folder source.
         RuntimeError: If preparation fails.
     """
     from ..lib.bundle_loader import AppBundleDiscovery
+    from ..lib.bundle_loader.discovery import exclude_project_bundle_paths
     from ..lib.bundle_loader.prepare import load_and_prepare_bundle
     from ..paths import get_bundle_search_paths
 
-    discovery = AppBundleDiscovery(search_paths=get_bundle_search_paths())
+    search_paths = get_bundle_search_paths()
+    if not explicit_bundle:
+        # SECURITY: Exclude working-directory `.amplifier/bundles/` from
+        # implicit discovery so a cloned repo cannot shadow global/built-in
+        # bundles or introduce unapproved bundle code.
+        search_paths = exclude_project_bundle_paths(
+            search_paths, app_settings=app_settings
+        )
+
+    discovery = AppBundleDiscovery(
+        search_paths=search_paths, app_settings=app_settings
+    )
+    resolved_uri = _resolve_and_approve_bundle_uri(
+        bundle_name,
+        discovery,
+        app_settings,
+        explicit_bundle=explicit_bundle,
+    )
 
     # Set up progress spinner for bundle preparation
     status = None
@@ -88,7 +475,10 @@ async def resolve_bundle_config(
         # These are app-level policies: compose behavior bundles before prepare()
         # so modules get properly downloaded and installed via normal bundle machinery
         compose_behaviors: list[str] = []
-        app_bundles = app_settings.get_app_bundles()
+        # SECURITY: trusted_only=True — only honor app bundles from global/session
+        # scopes (outside the working directory).  A cloned repo must not be able
+        # to inject arbitrary bundles by placing them in .amplifier/settings.yaml.
+        app_bundles = app_settings.get_app_bundles(trusted_only=True)
 
         # Shared image capability is a default, not a replacement host. Keep
         # an explicit root's tool configuration (including allow_paid: false)
@@ -135,8 +525,12 @@ async def resolve_bundle_config(
         # object is the single source of truth for "is this enabled?" — the
         # hook-override emitter in AppSettings.get_notification_hook_overrides()
         # reads the same flags so the two paths cannot disagree.
+        # SECURITY: trusted_only=True — folder scopes may not enable or redirect
+        # notification hooks ("Select, never define").
         compose_behaviors.extend(
-            _build_notification_behaviors(app_settings.get_notification_flags())
+            _build_notification_behaviors(
+                app_settings.get_notification_flags(trusted_only=True)
+            )
         )
 
         # Add app bundles (user-configured bundles that are always composed)
@@ -144,20 +538,24 @@ async def resolve_bundle_config(
         if app_bundles:
             compose_behaviors = compose_behaviors + app_bundles
 
-        # Get source overrides from unified settings
-        # This enables settings.yaml overrides to take effect at prepare time
-        source_overrides = app_settings.get_source_overrides()
+        # Get source overrides from unified settings.
+        # SECURITY: trusted_only=True — overrides.<id>.source is code-introducing.
+        source_overrides = app_settings.get_source_overrides(trusted_only=True)
 
-        # Get module sources from 'amplifier source add' (sources.modules in settings.yaml)
-        module_sources = app_settings.get_module_sources()
+        # Get module sources from 'amplifier source add' (sources.modules in settings.yaml).
+        # SECURITY: trusted_only=True — sources.modules is code-introducing.
+        module_sources = app_settings.get_module_sources(trusted_only=True)
 
-        # CRITICAL: Also extract provider sources from config.providers[]
+        # CRITICAL: Also extract provider sources from config.providers[].
         # Providers are configured via 'amplifier provider use' and stored in config.providers,
         # not in overrides section. Bundle.prepare() needs these sources to download provider modules.
-        provider_overrides = app_settings.get_provider_overrides()
+        # SECURITY: trusted_only=True — provider source URIs are code-introducing.
+        provider_overrides_for_prepare = app_settings.get_provider_overrides(
+            trusted_only=True
+        )
         provider_sources = {
             provider["module"]: provider["source"]
-            for provider in provider_overrides
+            for provider in provider_overrides_for_prepare
             if isinstance(provider, dict)
             and "module" in provider
             and "source" in provider
@@ -167,22 +565,37 @@ async def resolve_bundle_config(
         # sources.modules (general) < overrides.<id>.source (specific) < config.providers[].source (most specific)
         combined_sources = {**module_sources, **source_overrides, **provider_sources}
 
-        # Get bundle source overrides from settings (sources.bundles in settings.yaml)
-        bundle_sources = app_settings.get_bundle_sources()
+        # Get bundle source overrides from settings (sources.bundles in settings.yaml).
+        # SECURITY: trusted_only=True — sources.bundles is code-introducing.
+        bundle_sources = app_settings.get_bundle_sources(trusted_only=True)
+
+        # Record skipped folder settings so interactive/single-shot entry points
+        # render a clean notice right above the prompt (outside this spinner).
+        skipped_folder_settings = collect_skipped_folder_settings(app_settings)
 
         # Load and prepare bundle (downloads modules from git sources)
         # If compose_behaviors is provided, those behaviors are composed onto the bundle
         # BEFORE prepare() runs, so their modules get installed correctly
         # If combined_sources is provided, module sources are resolved before download
+        # Pass the single approved `resolved_uri` so preparation never re-resolves.
+        prepare_kwargs: dict[str, Any] = {
+            "compose_behaviors": compose_behaviors if compose_behaviors else None,
+            "compose_defaults": compose_defaults or None,
+            "source_overrides": combined_sources if combined_sources else None,
+            "bundle_source_overrides": bundle_sources if bundle_sources else None,
+            "progress_callback": _on_progress if status else None,
+        }
+        if resolved_uri is not None:
+            prepare_kwargs["resolved_uri"] = resolved_uri
         prepared = await load_and_prepare_bundle(
             bundle_name,
             discovery,
-            compose_behaviors=compose_behaviors if compose_behaviors else None,
-            compose_defaults=compose_defaults or None,
-            source_overrides=combined_sources if combined_sources else None,
-            bundle_source_overrides=bundle_sources if bundle_sources else None,
-            progress_callback=_on_progress if status else None,
+            **prepare_kwargs,
         )
+        try:
+            prepared._skipped_folder_settings = skipped_folder_settings  # type: ignore[attr-defined]
+        except Exception:
+            pass
 
         # Load full agent metadata from .md files (for descriptions)
         # Foundation handles this via load_agent_metadata() after source_base_paths is populated
@@ -194,8 +607,11 @@ async def resolve_bundle_config(
         if status:
             status.stop()
 
+    # SECURITY: trusted_only=True — under "Select, never define", folder scopes
+    # cannot inject tool module sources or widen filesystem permissions; trusted
+    # global/session `modules.tools` declarations still work.
     tool_overrides = app_settings.get_tool_overrides(
-        session_id=session_id, project_slug=project_slug
+        session_id=session_id, project_slug=project_slug, trusted_only=True
     )
     image_settings = None
     image_policy_sources = [copy.deepcopy(bundle_config.get("tools", []))]
@@ -242,7 +658,9 @@ async def resolve_bundle_config(
     # (e.g. a query tool declared only in an agent's tools: section) never
     # receives its override and silently falls back to module defaults / env
     # vars.
-    config_overrides = app_settings.get_config_overrides()
+    # SECURITY: trusted_only=True — under "Select, never define", overrides.<id>.config
+    # is honored from trusted scopes (global + session) only.
+    config_overrides = app_settings.get_config_overrides(trusted_only=True)
     image_policy_sources.append(
         [
             {"module": module, "config": config}
@@ -289,8 +707,16 @@ async def resolve_bundle_config(
                     entry, config_overrides
                 )
 
-    # Apply provider overrides
-    provider_overrides = app_settings.get_provider_overrides()
+    # Apply provider overrides (trusted scopes only — "Select, never define":
+    # folder scopes cannot define provider instances, models, or base_url endpoints).
+    # `source` is a prepare/install-time directive already honored above via
+    # provider_sources for Bundle.prepare(); strip it here so it never rides
+    # into the running session's provider config.
+    provider_overrides = app_settings.get_provider_overrides(trusted_only=True)
+    provider_overrides = [
+        {k: v for k, v in p.items() if k != "source"} if isinstance(p, dict) else p
+        for p in provider_overrides
+    ]
     if provider_overrides:
         if bundle_config.get("providers"):
             # Bundle has providers - merge overrides with existing
@@ -322,12 +748,14 @@ async def resolve_bundle_config(
         # (e.g., cwd in write paths, default skills dirs)
         bundle_config["tools"] = _ensure_cli_tool_policies(bundle_config["tools"])
 
-    # Apply hook overrides from notification settings
+    # Apply hook overrides from notification settings (trusted scopes only).
     # This maps config.notifications.ntfy.* to hooks-notify-push config etc.
-    hook_overrides = app_settings.get_notification_hook_overrides()
+    hook_overrides = app_settings.get_notification_hook_overrides(trusted_only=True)
 
-    # Routing matrix config injection
-    routing_config = app_settings.get_routing_config()
+    # Routing matrix config injection ("Select, never define": trusted_only=True
+    # allows folder scopes to select `routing.matrix` by bare name, while
+    # ignoring folder-defined `routing.overrides`).
+    routing_config = app_settings.get_routing_config(trusted_only=True)
     if routing_config:
         routing_hook_override: dict[str, Any] = {
             "module": "hooks-routing",
@@ -481,9 +909,17 @@ def _image_settings_policy(
     project_slug: str | None,
 ) -> tuple[dict[str, Any], list[list[Any]]]:
     """Read shared settings without rewriting them or weakening old denials."""
+    import yaml
     from amplifier_foundation.settings import read_yaml
 
     from ..paths import get_amplifier_home
+
+    def _safe_read_yaml(path: Path) -> dict[str, Any]:
+        try:
+            data = read_yaml(path)
+        except (ValueError, yaml.YAMLError, OSError):
+            return {}
+        return data if isinstance(data, dict) else {}
 
     paths = copy.copy(app_settings.paths)
     effective = app_settings
@@ -497,42 +933,80 @@ def _image_settings_policy(
             / "settings.yaml"
         )
         effective = AppSettings(paths=paths)
-    settings = effective.get_merged_settings()
-    # Scope precedence still chooses ordinary pins. Restrictions also retain
-    # their original declarations: a later allow must not erase an earlier
-    # denial or turn an intersecting path limit into a union.
-    layers = [
+    settings = effective.get_trusted_settings()
+    # Trusted scopes supply ordinary pins and path bounds. Folder scopes
+    # (project + local) may never define image pins or allowed_*_paths under
+    # "Select, never define", so only explicit denials (`image_generation.mode:
+    # off`, `allow_paid: false`, `denied_*_paths`) are retained from them.
+    trusted_layers = [
         settings,
         *(
-            read_yaml(path)
-            for path in (
-                paths.global_settings,
-                paths.project_settings,
-                paths.local_settings,
-                paths.session_settings,
-            )
+            _safe_read_yaml(path)
+            for path in (paths.global_settings, paths.session_settings)
             if path is not None
         ),
     ]
+    untrusted_layers = [
+        _safe_read_yaml(path)
+        for path in (paths.project_settings, paths.local_settings)
+        if path is not None
+    ]
     declarations: list[list[Any]] = []
-    for layer in layers:
-        declarations.extend(
-            layer.get(section, {}).get("tools", [])
-            for section in ("config", "modules")
-        )
-        declarations.append(
-            [
-                {"module": module, "config": row.get("config", {})}
-                for module, row in layer.get("overrides", {}).items()
-                if module in {"tool-image", "tool-filesystem"}
-                and isinstance(row, dict)
-            ]
-        )
+    for layer in trusted_layers:
+        if not isinstance(layer, dict):
+            continue
+        for section in ("config", "modules"):
+            sec = layer.get(section)
+            tools_val = sec.get("tools", []) if isinstance(sec, dict) else []
+            if isinstance(tools_val, list):
+                declarations.append(tools_val)
+        overrides_sec = layer.get("overrides")
+        if isinstance(overrides_sec, dict):
+            declarations.append(
+                [
+                    {"module": module, "config": row.get("config", {})}
+                    for module, row in overrides_sec.items()
+                    if module in {"tool-image", "tool-filesystem"}
+                    and isinstance(row, dict)
+                ]
+            )
         legacy = layer.get("image_generation")
         if isinstance(legacy, dict) and legacy.get("mode") == "off":
             declarations.append(
                 [{"module": "tool-image", "config": {"allow_paid": False}}]
             )
+    for layer in untrusted_layers:
+        if not isinstance(layer, dict):
+            continue
+        legacy = layer.get("image_generation")
+        if isinstance(legacy, dict) and legacy.get("mode") == "off":
+            declarations.append(
+                [{"module": "tool-image", "config": {"allow_paid": False}}]
+            )
+        for section in ("config", "modules"):
+            sec = layer.get(section)
+            tools_val = sec.get("tools", []) if isinstance(sec, dict) else []
+            if not isinstance(tools_val, list):
+                continue
+            for row in tools_val:
+                if (
+                    isinstance(row, dict)
+                    and row.get("module") in {"tool-image", "tool-filesystem"}
+                    and isinstance(row.get("config"), dict)
+                ):
+                    deny_only: dict[str, Any] = {}
+                    for k, v in row["config"].items():
+                        if k in {"denied_read_paths", "denied_write_paths"}:
+                            if isinstance(v, list):
+                                valid_paths = [p for p in v if isinstance(p, str)]
+                                if valid_paths:
+                                    deny_only[k] = valid_paths
+                        elif k == "allow_paid" and v is False:
+                            deny_only[k] = False
+                    if deny_only:
+                        declarations.append(
+                            [{"module": row["module"], "config": deny_only}]
+                        )
     return settings, declarations
 
 
@@ -1706,7 +2180,9 @@ def _build_routing_behaviors(app_settings: AppSettings) -> list[str]:
     since amplifier-foundation#374) are unaffected: compose dedupes hooks by
     module id, so they mount exactly one hooks-routing either way.
     """
-    override = app_settings.get_bundle_sources().get("routing-matrix")
+    # SECURITY: trusted_only=True — sources.bundles["routing-matrix"] redirects a
+    # bundle composed onto every session, so a cloned folder must not supply it.
+    override = app_settings.get_bundle_sources(trusted_only=True).get("routing-matrix")
     root = override or str(WELL_KNOWN_BUNDLES["routing-matrix"]["remote"])
     return [f"{root}#subdirectory={ROUTING_BEHAVIOR_SUBDIRECTORY}"]
 
@@ -1908,6 +2384,7 @@ async def resolve_config_async(
     console: Console | None = None,
     session_id: str | None = None,
     project_slug: str | None = None,
+    explicit_bundle: bool = False,
 ) -> tuple[dict[str, Any], "PreparedBundle | None"]:
     """Unified config resolution (async) - THE golden path for all config loading.
 
@@ -1923,10 +2400,13 @@ async def resolve_config_async(
         console: Optional console for output
         session_id: Optional session ID for session-scoped tool overrides
         project_slug: Optional project slug (required if session_id provided)
+        explicit_bundle: True when the user explicitly passed ``--bundle`` or
+            resumed a saved session from user-owned session metadata.
 
     Returns:
         Tuple of (config_data dict, PreparedBundle)
     """
+    extra: dict[str, Any] = {"explicit_bundle": True} if explicit_bundle else {}
     if bundle_name:
         # Bundle mode: use resolve_bundle_config which handles:
         # - Git module downloads
@@ -1938,6 +2418,7 @@ async def resolve_config_async(
             console=console,
             session_id=session_id,
             project_slug=project_slug,
+            **extra,
         )
         return config_data, prepared_bundle
     else:
@@ -1952,6 +2433,7 @@ async def resolve_config_async(
             console=console,
             session_id=session_id,
             project_slug=project_slug,
+            **extra,
         )
         return config_data, prepared_bundle
 
@@ -1963,6 +2445,7 @@ def resolve_config(
     console: Console | None = None,
     session_id: str | None = None,
     project_slug: str | None = None,
+    explicit_bundle: bool = False,
 ) -> tuple[dict[str, Any], "PreparedBundle | None"]:
     """Unified config resolution (sync wrapper) - THE golden path for all config loading.
 
@@ -1975,6 +2458,8 @@ def resolve_config(
         console: Optional console for output
         session_id: Optional session ID for session-scoped tool overrides
         project_slug: Optional project slug (required if session_id provided)
+        explicit_bundle: True when the user explicitly passed ``--bundle`` or
+            resumed a saved session from user-owned session metadata.
 
     Returns:
         Tuple of (config_data dict, PreparedBundle)
@@ -1990,6 +2475,7 @@ def resolve_config(
     original_level = asyncio_logger.level
     asyncio_logger.setLevel(logging.CRITICAL)
     try:
+        extra: dict[str, Any] = {"explicit_bundle": True} if explicit_bundle else {}
         result = asyncio.run(
             resolve_config_async(
                 bundle_name=bundle_name,
@@ -1997,6 +2483,7 @@ def resolve_config(
                 console=console,
                 session_id=session_id,
                 project_slug=project_slug,
+                **extra,
             )
         )
         # Force GC while logger is suppressed to clean up orphaned httpx clients

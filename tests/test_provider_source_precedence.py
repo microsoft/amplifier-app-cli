@@ -35,6 +35,7 @@ def _settings(
     settings = MagicMock()
     settings.get_module_sources.return_value = module_sources or {}
     settings.get_merged_settings.return_value = merged or {}
+    settings.get_trusted_settings.return_value = merged or {}
     settings.get_source_overrides.return_value = source_overrides or {}
     settings.get_provider_overrides.return_value = provider_overrides or []
     return settings

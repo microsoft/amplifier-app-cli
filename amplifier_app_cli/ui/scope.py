@@ -25,13 +25,13 @@ _SCOPE_INFO: dict[str, tuple[str, str, str, str]] = {
     "project": (
         "project",
         ".amplifier/settings.yaml",
-        "Team settings, committed to git",
+        "Select bundle, provider, or routing for this repo (committed)",
         "(team-shared, committed)",
     ),
     "local": (
         "local",
         ".amplifier/settings.local.yaml",
-        "This machine only, gitignored",
+        "Select bundle, provider, or routing on this machine (gitignored)",
         "(this machine only, gitignored)",
     ),
 }

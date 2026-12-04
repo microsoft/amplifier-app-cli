@@ -76,7 +76,9 @@ def run_selection_boundary(monkeypatch, isolated_bundle_settings):
     )
     selected = []
 
-    def activation_boundary(*, bundle_name, app_settings, console):
+    def activation_boundary(
+        *, bundle_name, app_settings, console, explicit_bundle=False
+    ):
         selected.append(bundle_name)
         raise click.exceptions.Exit(0)
 

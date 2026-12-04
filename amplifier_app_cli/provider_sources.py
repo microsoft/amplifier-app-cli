@@ -111,8 +111,10 @@ def get_effective_provider_sources(
     sources = dict(DEFAULT_PROVIDER_SOURCES)
 
     if config_manager:
-        # 1. Apply source overrides for known providers (sources.modules)
-        overrides = config_manager.get_module_sources()
+        # 1. Apply source overrides for known providers (sources.modules).
+        # SECURITY: trusted_only=True — sources.modules is code-introducing; a cloned
+        # repo must not redirect module resolution to attacker-controlled git sources.
+        overrides = config_manager.get_module_sources(trusted_only=True)
         for module_id, source in overrides.items():
             if module_id.startswith("provider-") or module_id in sources:
                 sources[module_id] = source
@@ -122,7 +124,11 @@ def get_effective_provider_sources(
 
         # 2. Add user-added provider modules from settings
         # These are providers added via `amplifier module add provider-X --source ...`
-        merged = config_manager.get_merged_settings()
+        # SECURITY: read modules.providers[].source from the trusted (global + session)
+        # merge only — these source URIs are code-introducing, exactly like the explicit
+        # sources.modules overrides above.  A cloned folder's .amplifier/ settings must not
+        # be able to redirect a provider module's code to an attacker-controlled source.
+        merged = config_manager.get_trusted_settings()
         settings_providers = merged.get("modules", {}).get("providers", [])
         for provider in settings_providers:
             if isinstance(provider, dict):
@@ -139,8 +145,11 @@ def get_effective_provider_sources(
 
         # 3. Apply `overrides.<module_id>.source` from settings.yaml.
         # Higher precedence than sources.modules, matching the runtime.
+        # SECURITY: trusted_only=True — overrides.<id>.source is code-introducing.
         try:
-            for module_id, source in config_manager.get_source_overrides().items():
+            for module_id, source in config_manager.get_source_overrides(
+                trusted_only=True
+            ).items():
                 if module_id.startswith("provider-") or module_id in sources:
                     if sources.get(module_id) != source:
                         logger.debug(
@@ -153,8 +162,9 @@ def get_effective_provider_sources(
         # 4. Apply `config.providers[].source` - written by `amplifier provider add`
         # and `amplifier provider use --source`. This is the most specific signal a
         # user can give about which build of a provider they want, so it wins.
+        # SECURITY: trusted_only=True — config.providers[].source is code-introducing.
         try:
-            for provider in config_manager.get_provider_overrides():
+            for provider in config_manager.get_provider_overrides(trusted_only=True):
                 if not isinstance(provider, dict):
                     continue
                 module_id = provider.get("module")

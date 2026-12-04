@@ -65,7 +65,7 @@ def status():
     Note: ntfy topic is never displayed for security reasons.
     """
     settings = _get_app_settings()
-    config = settings.get_notification_config()
+    config = settings.get_notification_config(trusted_only=True)
     has_topic = _has_ntfy_topic()
 
     if not config and not has_topic:
@@ -135,10 +135,8 @@ def status():
 @click.option(
     "--preview-length", type=int, help="Max characters for preview (default: 100)"
 )
-@click.option("--local", "scope_flag", flag_value="local", help="Apply to local scope")
-@click.option(
-    "--project", "scope_flag", flag_value="project", help="Apply to project scope"
-)
+@click.option("--local", "scope_flag", flag_value="local", hidden=True)
+@click.option("--project", "scope_flag", flag_value="project", hidden=True)
 @click.option(
     "--global",
     "scope_flag",
@@ -162,7 +160,6 @@ def desktop_cmd(
         amplifier notify desktop --enable
         amplifier notify desktop --disable
         amplifier notify desktop --enable --show-preview --global
-        amplifier notify desktop --no-show-device --local
     """
     # Check if any option was provided
     if all(
@@ -171,7 +168,7 @@ def desktop_cmd(
     ):
         # No options - show current desktop config
         settings = _get_app_settings()
-        config = settings.get_notification_config().get("desktop", {})
+        config = settings.get_notification_config(trusted_only=True).get("desktop", {})
         if not config:
             console.print("[yellow]Desktop notifications not configured[/yellow]")
             console.print("\n[dim]Enable with: amplifier notify desktop --enable[/dim]")
@@ -180,6 +177,12 @@ def desktop_cmd(
             for key, value in config.items():
                 console.print(f"  {key}: {value}")
         return
+
+    if scope_flag in ("local", "project"):
+        raise click.UsageError(
+            "Notifications can only be configured globally in "
+            "~/.amplifier/settings.yaml (omit --project/--local or pass --global)."
+        )
 
     # Determine scope
     config_manager = create_config_manager()
@@ -200,8 +203,9 @@ def desktop_cmd(
     # Build config from provided options
     settings = _get_app_settings()
 
-    # Get existing config at this scope to merge with
-    existing = settings.get_notification_config().get("desktop", {})
+    # Get existing config from trusted global scope to merge with (never carry
+    # untrusted folder notification fields into ~/.amplifier/settings.yaml).
+    existing = settings.get_notification_config(trusted_only=True).get("desktop", {})
     new_config = dict(existing)
 
     if enable is not None:
@@ -234,10 +238,8 @@ def desktop_cmd(
     "--enable/--disable", default=None, help="Enable or disable ntfy push notifications"
 )
 @click.option("--server", type=str, help="ntfy server URL (default: https://ntfy.sh)")
-@click.option("--local", "scope_flag", flag_value="local", help="Apply to local scope")
-@click.option(
-    "--project", "scope_flag", flag_value="project", help="Apply to project scope"
-)
+@click.option("--local", "scope_flag", flag_value="local", hidden=True)
+@click.option("--project", "scope_flag", flag_value="project", hidden=True)
 @click.option(
     "--global",
     "scope_flag",
@@ -273,7 +275,7 @@ def ntfy_cmd(
     if all(v is None for v in [enable, server]):
         # No options - show current ntfy config
         settings = _get_app_settings()
-        config = settings.get_notification_config().get("ntfy", {})
+        config = settings.get_notification_config(trusted_only=True).get("ntfy", {})
         console.print("[bold]ntfy notification settings:[/bold]")
         console.print(f"  enabled: {config.get('enabled', False)}")
         console.print(
@@ -284,6 +286,12 @@ def ntfy_cmd(
         if not has_topic:
             console.print("\n[dim]Configure with: amplifier notify ntfy --enable[/dim]")
         return
+
+    if scope_flag in ("local", "project"):
+        raise click.UsageError(
+            "Notifications can only be configured globally in "
+            "~/.amplifier/settings.yaml (omit --project/--local or pass --global)."
+        )
 
     # Determine scope for settings.yaml options (not topic)
     config_manager = create_config_manager()
@@ -328,8 +336,10 @@ def ntfy_cmd(
         key_manager.save_key(NTFY_TOPIC_ENV_VAR, topic)
         console.print("[green]✓ Topic saved to ~/.amplifier/keys.env[/green]")
 
-    # Build config for settings.yaml (non-secret options only)
-    existing = settings.get_notification_config().get("ntfy", {})
+    # Build config for settings.yaml (non-secret options only; read trusted
+    # settings so untrusted folder fields like ntfy.server cannot be promoted
+    # into ~/.amplifier/settings.yaml).
+    existing = settings.get_notification_config(trusted_only=True).get("ntfy", {})
     new_config = dict(existing)
 
     # Remove topic from config if it somehow exists (security cleanup)

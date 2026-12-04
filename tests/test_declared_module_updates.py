@@ -118,7 +118,9 @@ def scenario(tmp_path, monkeypatch):
     monkeypatch.setattr(
         updater,
         "create_config_manager",
-        lambda: SimpleNamespace(get_merged_settings=dict),
+        lambda: SimpleNamespace(
+            get_merged_settings=dict, get_active_bundle=lambda: None
+        ),
     )
     behind = {TOOL, HOOK}
     errors = {}

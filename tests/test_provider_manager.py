@@ -29,6 +29,9 @@ def test_provider_override_persists_under_config_section(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     fake_home = tmp_path / "home"
     fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.setenv("AMPLIFIER_HOME", str(fake_home / ".amplifier"))
     monkeypatch.setattr(
         "amplifier_app_cli.paths.Path.home", classmethod(lambda cls: fake_home)
     )
@@ -42,17 +45,23 @@ def test_provider_override_persists_under_config_section(tmp_path, monkeypatch):
         config={"default_model": "claude-sonnet-4-5"},
     )
 
-    settings_path = tmp_path / ".amplifier" / "settings.local.yaml"
-    assert settings_path.exists()
-
-    file_contents = yaml.safe_load(settings_path.read_text())
-    provider_entry = file_contents["config"]["providers"][0]
-    assert provider_entry["module"] == "provider-anthropic"
-    assert provider_entry["source"].startswith(
+    # Full definition saved in global; pure priority selection stub saved in local
+    global_path = fake_home / ".amplifier" / "settings.yaml"
+    assert global_path.exists()
+    global_entry = yaml.safe_load(global_path.read_text())["config"]["providers"][0]
+    assert global_entry["module"] == "provider-anthropic"
+    assert global_entry["source"].startswith(
         "git+https://github.com/microsoft/amplifier-module-provider-anthropic"
     )
 
-    provider = manager.get_current_provider()
+    settings_path = tmp_path / ".amplifier" / "settings.local.yaml"
+    assert settings_path.exists()
+    file_contents = yaml.safe_load(settings_path.read_text())
+    assert file_contents["config"]["providers"] == [
+        {"module": "provider-anthropic", "config": {"priority": 0}}
+    ]
+
+    provider = manager.get_current_provider(trusted_only=True)
     assert provider is not None
     assert provider.module_id == "provider-anthropic"
     assert provider.source == "local"
@@ -62,7 +71,8 @@ def test_provider_override_persists_under_config_section(tmp_path, monkeypatch):
     cleared_contents = yaml.safe_load(settings_path.read_text()) or {}
     config_section = cleared_contents.get("config") or {}
     assert "providers" not in config_section
-    assert manager.get_current_provider() is None
+    manager.reset_provider("global")
+    assert manager.get_current_provider(trusted_only=True) is None
 
 
 class TestGetProviderConfigPrioritySelection:

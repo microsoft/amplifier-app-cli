@@ -754,13 +754,13 @@ class TestProviderEdit:
         )
 
     def test_provider_edit_accepts_scope(self, tmp_path):
-        """provider edit --scope project should write the updated entry to project scope."""
+        """provider edit --scope project saves definition to global and selection stub to project."""
         settings = _make_settings(tmp_path)
         _seed_provider(
             settings,
             "provider-anthropic",
             {"default_model": "claude-sonnet-4-6"},
-            priority=1,
+            priority=2,
         )
 
         from amplifier_app_cli.commands.provider import provider
@@ -783,11 +783,17 @@ class TestProviderEdit:
             )
 
         assert result.exit_code == 0, f"Output: {result.output}"
-        # The updated entry should appear in project scope
+        # Full definition updated in global (preserving global priority=2)
+        global_providers = settings.get_scope_provider_overrides("global")
+        assert len(global_providers) == 1
+        assert global_providers[0]["module"] == "provider-anthropic"
+        assert global_providers[0]["config"]["default_model"] == "claude-opus-4-6"
+        assert global_providers[0]["config"]["priority"] == 2
+        # Pure selection stub written to project scope (priority=0)
         project_providers = settings.get_scope_provider_overrides("project")
-        assert len(project_providers) == 1
-        assert project_providers[0]["module"] == "provider-anthropic"
-        assert project_providers[0]["config"]["default_model"] == "claude-opus-4-6"
+        assert project_providers == [
+            {"module": "provider-anthropic", "config": {"priority": 0}}
+        ]
 
     def test_provider_edit_scope_guard(self, tmp_path):
         """provider edit --scope project from home directory should show an error."""
@@ -1553,7 +1559,9 @@ class TestProviderModelsConfiguredInstances:
 
         assert result.exit_code == 0, result.output
         assert "The model catalog for 'unconfigured' returned no models." in result.output
-        manager.get_provider_config.assert_called_once_with("provider-unconfigured")
+        manager.get_provider_config.assert_called_once_with(
+            "provider-unconfigured", trusted_only=True
+        )
         get_models.assert_called_once()
         assert get_models.call_args.args[0] == "provider-unconfigured"
         assert get_models.call_args.kwargs["collected_config"] is None

@@ -2143,18 +2143,22 @@ async def resume_sub_session(
             expand_env_vars,
         )
 
+        # SECURITY: trusted_only=True — resume must not assume a clean working
+        # directory ("Select, never define").  Credential refresh reads live
+        # overrides only from trusted scopes (global + session) so folder-origin
+        # provider/module/notification values are never consulted at resume time.
         _live_settings = AppSettings()
-        _config_overrides_raw = _live_settings.get_config_overrides()
+        _config_overrides_raw = _live_settings.get_config_overrides(trusted_only=True)
         _config_overrides = (
             _config_overrides_raw
             if isinstance(_config_overrides_raw, dict)
             else {}
         )
         _provider_overrides = _provider_override_configs(
-            _live_settings.get_provider_overrides()
+            _live_settings.get_provider_overrides(trusted_only=True)
         )
         _notification_overrides = _provider_override_configs(
-            _live_settings.get_notification_hook_overrides()
+            _live_settings.get_notification_hook_overrides(trusted_only=True)
         )
 
         _refreshed_config = dict(merged_config)

@@ -202,6 +202,7 @@ UNION_CONFIG_FIELDS = frozenset(
         "allowed_write_paths",
         "allowed_read_paths",
         "denied_write_paths",
+        "denied_read_paths",
     }
 )
 

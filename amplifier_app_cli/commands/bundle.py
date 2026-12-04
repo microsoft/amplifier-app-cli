@@ -6,6 +6,7 @@ Bundles are the configuration format for configuring Amplifier sessions.
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 import sys
 from typing import TYPE_CHECKING
 from typing import Any
@@ -140,7 +141,7 @@ def _show_user_bundles(
     """Show bundles intended for user selection (default view)."""
     bundles = discovery.list_bundles(show_all=False)
     app_settings = AppSettings()
-    app_bundles = app_settings.get_app_bundles()
+    app_bundles = app_settings.get_app_bundles(trusted_only=True)
 
     if not bundles and not app_bundles:
         console.print("[yellow]No bundles found.[/yellow]")
@@ -682,17 +683,73 @@ def _render_bundle_show_text(
 )
 def bundle_use(name: str, scope_flag: str | None):
     """Set a bundle as active."""
-    # Verify bundle exists
+    app_settings = AppSettings()
+
+    from ..lib.bundle_loader.discovery import (
+        exclude_project_bundle_paths,
+        is_uri_in_untrusted_project_bundles,
+        resolve_bundle_in_path,
+    )
+    from ..runtime.config import _normalize_bundle_uri
+
+    # Exclude working-folder `.amplifier/bundles/` from default discovery so a
+    # cloned repo cannot shadow the user's global bundles or silently poison
+    # `~/.amplifier/settings.yaml`.
     discovery = AppBundleDiscovery()
+    if hasattr(discovery, "_search_paths") and isinstance(
+        discovery._search_paths, list
+    ):
+        discovery._search_paths = exclude_project_bundle_paths(
+            discovery._search_paths, app_settings=app_settings
+        )
+
     uri = discovery.find(name)
+    trusted_added = app_settings.get_added_bundles(trusted_only=True)
+    registered_uri = trusted_added.get(name) if isinstance(trusted_added, dict) else None
+    is_explicitly_trusted = (
+        isinstance(registered_uri, str)
+        and isinstance(uri, str)
+        and _normalize_bundle_uri(registered_uri) == _normalize_bundle_uri(uri)
+    )
+    if (
+        uri
+        and not is_explicitly_trusted
+        and is_uri_in_untrusted_project_bundles(uri, app_settings=app_settings)
+    ):
+        console.print(
+            f"[red]Error:[/red] Bundle '{escape_markup(name)}' resolves to this "
+            f"folder's untrusted directory ({escape_markup(uri)})."
+        )
+        console.print(
+            "Folder bundles cannot be silently trusted. Inspect it first, then "
+            "register it explicitly with:"
+        )
+        console.print(f"  [cyan]amplifier bundle add {escape_markup(uri)}[/cyan]")
+        sys.exit(1)
+
     if not uri:
+        folder_uri = resolve_bundle_in_path(Path.cwd() / ".amplifier" / "bundles", name)
+        if folder_uri:
+            console.print(
+                f"[red]Error:[/red] Bundle '{escape_markup(name)}' was only found "
+                f"inside this folder ({escape_markup(folder_uri)})."
+            )
+            console.print(
+                "Folder bundles cannot be silently trusted. Inspect it first, then "
+                "register it explicitly with:"
+            )
+            console.print(
+                f"  [cyan]amplifier bundle add {escape_markup(folder_uri)}[/cyan]"
+            )
+            console.print(
+                f"  [cyan]amplifier bundle use {escape_markup(name)}[/cyan]"
+            )
+            sys.exit(1)
         console.print(f"[red]Error:[/red] Bundle '{name}' not found")
         console.print("\nAvailable bundles:")
         for b in discovery.list_bundles():
             console.print(f"  • {b}")
         sys.exit(1)
-
-    app_settings = AppSettings()
 
     # Validate scope availability
     try:
@@ -859,7 +916,8 @@ def _find_bundle_scope(app_settings: AppSettings) -> ScopeType | None:
 
 
 def _get_bundle_source_scope(app_settings: AppSettings) -> str:
-    """Determine which scope the active bundle comes from."""
+    """Determine which scope the effective active bundle comes from."""
+    active = app_settings.get_active_bundle()
     # Check scopes in precedence order
     scope_labels: list[tuple[ScopeType, str]] = [
         ("local", ".amplifier/settings.local.yaml"),
@@ -871,7 +929,11 @@ def _get_bundle_source_scope(app_settings: AppSettings) -> str:
             continue
         try:
             settings = app_settings._read_scope(scope)
-            if settings and "bundle" in settings and settings["bundle"].get("active"):
+            if (
+                settings
+                and isinstance(settings.get("bundle"), dict)
+                and settings["bundle"].get("active") == active
+            ):
                 return label
         except Exception:
             pass
@@ -892,7 +954,30 @@ def _get_bundle_source_scope(app_settings: AppSettings) -> str:
     is_flag=True,
     help="Add as app bundle (automatically composed with all sessions)",
 )
-def bundle_add(uri: str, name_override: str | None, app: bool):
+@click.option(
+    "--local",
+    "scope_flag",
+    flag_value="local",
+    help="Register globally and select for this folder (.amplifier/settings.local.yaml)",
+)
+@click.option(
+    "--project",
+    "scope_flag",
+    flag_value="project",
+    help="Register globally and select for this project (.amplifier/settings.yaml)",
+)
+@click.option(
+    "--global",
+    "scope_flag",
+    flag_value="global",
+    help="Register globally (~/.amplifier/settings.yaml)",
+)
+def bundle_add(
+    uri: str,
+    name_override: str | None,
+    app: bool,
+    scope_flag: str | None = None,
+):
     """Add a behavior or root bundle.
 
     URI is the location of the bundle (git+https://, file://, etc.).
@@ -918,17 +1003,82 @@ def bundle_add(uri: str, name_override: str | None, app: bool):
     Neither needs to be added. Run `amplifier bundle use anchors` to select Anchors.
     When authoring a new root, use Anchors as its canonical base.
     """
+    if app and scope_flag in ("local", "project"):
+        raise click.UsageError(
+            "App bundles (--app) apply to every session and must be added globally "
+            "in ~/.amplifier/settings.yaml (omit --project/--local or pass --global)."
+        )
+
     from amplifier_foundation import load_bundle
 
-    from ..lib.bundle_loader.discovery import AppBundleDiscovery
+    from ..lib.bundle_loader.discovery import (
+        AppBundleDiscovery,
+        exclude_project_bundle_paths,
+        is_uri_in_untrusted_project_bundles,
+        resolve_bundle_in_path,
+    )
+    from ..runtime.config import _normalize_bundle_uri
 
-    # Resolve bare names to canonical URIs before storing.
-    # This follows the same pattern as load_and_prepare_bundle() in prepare.py
-    # which uses discovery.find() to resolve names that aren't already URIs.
+    # Resolve bare names to canonical URIs before storing, excluding untrusted
+    # working-folder `.amplifier/bundles/` so a cloned repo cannot shadow the
+    # user's global bundles or silently poison `~/.amplifier/settings.yaml`.
     uri_prefixes = ("git+", "file://", "http://", "https://", "zip+")
     if not uri.startswith(uri_prefixes):
+        lookup_settings = AppSettings()
         discovery = AppBundleDiscovery()
+        if hasattr(discovery, "_search_paths") and isinstance(
+            discovery._search_paths, list
+        ):
+            discovery._search_paths = exclude_project_bundle_paths(
+                discovery._search_paths, app_settings=lookup_settings
+            )
         resolved = discovery.find(uri)
+        trusted_added = lookup_settings.get_added_bundles(trusted_only=True)
+        registered_uri = (
+            trusted_added.get(uri) if isinstance(trusted_added, dict) else None
+        )
+        is_explicitly_trusted = (
+            isinstance(registered_uri, str)
+            and isinstance(resolved, str)
+            and _normalize_bundle_uri(registered_uri)
+            == _normalize_bundle_uri(resolved)
+        )
+        if (
+            resolved
+            and not is_explicitly_trusted
+            and is_uri_in_untrusted_project_bundles(
+                resolved, app_settings=lookup_settings
+            )
+        ):
+            console.print(
+                f"[red]Error:[/red] Bundle '{escape_markup(uri)}' resolves to this "
+                f"folder's untrusted directory ({escape_markup(resolved)})."
+            )
+            console.print(
+                "To explicitly trust and register a folder bundle, inspect it first "
+                "and pass its full URI:"
+            )
+            console.print(
+                f"  [cyan]amplifier bundle add {escape_markup(resolved)}[/cyan]"
+            )
+            sys.exit(1)
+        if not resolved:
+            folder_uri = resolve_bundle_in_path(
+                Path.cwd() / ".amplifier" / "bundles", uri
+            )
+            if folder_uri:
+                console.print(
+                    f"[red]Error:[/red] Bundle '{escape_markup(uri)}' was only found "
+                    f"inside this folder ({escape_markup(folder_uri)})."
+                )
+                console.print(
+                    "Folder bundles cannot be added by bare name. Inspect it first, "
+                    "then pass its explicit URI:"
+                )
+                console.print(
+                    f"  [cyan]amplifier bundle add {escape_markup(folder_uri)}[/cyan]"
+                )
+                sys.exit(1)
         if resolved:
             uri = resolved
 
@@ -958,7 +1108,7 @@ def bundle_add(uri: str, name_override: str | None, app: bool):
 
     if app:
         # Add as app bundle (always composed onto sessions)
-        existing_app_bundles = app_settings.get_app_bundles()
+        existing_app_bundles = app_settings.get_app_bundles(trusted_only=True)
 
         if uri in existing_app_bundles:
             console.print(
@@ -979,7 +1129,7 @@ def bundle_add(uri: str, name_override: str | None, app: bool):
         console.print("[dim]Use 'amplifier bundle list' to see all bundles[/dim]")
     else:
         # Add to bundle.added in settings.yaml
-        existing = app_settings.get_added_bundles()
+        existing = app_settings.get_added_bundles(trusted_only=True)
         existing_alias = next(
             (
                 existing_name
@@ -1018,10 +1168,32 @@ def bundle_add(uri: str, name_override: str | None, app: bool):
             console.print(f"  Version: {bundle_version}")
         if name_override and name_override != bundle_name:
             console.print(f"  [dim](Bundle's canonical name: {bundle_name})[/dim]")
-        console.print("\n[dim]Use 'amplifier bundle list' to see all bundles[/dim]")
-        console.print(
-            f"[dim]Use 'amplifier bundle use {name}' to activate this bundle[/dim]"
-        )
+        if scope_flag in ("local", "project"):
+            try:
+                target_scope, was_fallback = get_effective_scope(
+                    cast(ScopeType, scope_flag),
+                    app_settings,
+                    default_scope="global",
+                )
+            except ScopeNotAvailableError as e:
+                console.print(f"[red]Error:[/red] {escape_markup(e.message)}")
+                sys.exit(1)
+            app_settings.set_active_bundle(name, scope=target_scope)
+            target_file = (
+                ".amplifier/settings.local.yaml"
+                if target_scope == "local"
+                else ".amplifier/settings.yaml"
+                if target_scope == "project"
+                else "~/.amplifier/settings.yaml"
+            )
+            console.print(
+                f"[green]✓ Selected bundle '{name}' in {target_scope} settings ({target_file})[/green]"
+            )
+        else:
+            console.print("\n[dim]Use 'amplifier bundle list' to see all bundles[/dim]")
+            console.print(
+                f"[dim]Use 'amplifier bundle use {name}' to activate this bundle[/dim]"
+            )
 
 
 @bundle.command(name="remove")
@@ -1061,7 +1233,7 @@ def bundle_remove(name: str, app: bool):
 
     if app:
         # Remove app bundle
-        app_bundles = app_settings.get_app_bundles()
+        app_bundles = app_settings.get_app_bundles(trusted_only=True)
 
         # Check if name is a URI directly in the list
         if name in app_bundles:
@@ -1103,7 +1275,7 @@ def bundle_remove(name: str, app: bool):
     # Also check if bundle exists in bundle.app and remove it
     # This fixes the issue where app bundles continue running after removal
     app_removed = False
-    app_bundles = app_settings.get_app_bundles()
+    app_bundles = app_settings.get_app_bundles(trusted_only=True)
 
     # Search for all bundle URIs that match the name (exact match)
     matching_app_uris = []

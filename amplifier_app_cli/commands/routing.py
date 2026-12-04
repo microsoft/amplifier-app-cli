@@ -414,7 +414,7 @@ def _get_configured_provider_types(settings: AppSettings) -> set[str]:
 
     E.g., {'anthropic', 'openai', 'github-copilot', 'ornith', 'qwen-3.6'}
     """
-    providers = settings.get_provider_overrides()
+    providers = settings.get_provider_overrides(trusted_only=True)
     types: set[str] = set()
     for p in providers:
         module = p.get("module", "")
@@ -545,7 +545,7 @@ class _LiveModels:
         silently return [] and mark every openai candidate unverified.
         """
         raw: set[str] = set()
-        for p in self._settings.get_provider_overrides():
+        for p in self._settings.get_provider_overrides(trusted_only=True):
             module = str(p.get("module", ""))
             raw.add(module.removeprefix("provider-"))
             if p.get("id"):
@@ -663,7 +663,7 @@ def routing_list(compact: bool, detailed: bool, fmt: str):
         console.print("[yellow]No valid routing matrices found.[/yellow]")
         return
 
-    routing_config = settings.get_routing_config()
+    routing_config = settings.get_routing_config(trusted_only=True)
     active_matrix = routing_config.get("matrix", "balanced")
     provider_types = _get_configured_provider_types(settings)
     view = resolve_view(
@@ -792,7 +792,7 @@ def routing_show(matrix_name: str | None, compact: bool, detailed: bool, fmt: st
 
     # Determine which matrix to show
     if matrix_name is None:
-        routing_config = settings.get_routing_config()
+        routing_config = settings.get_routing_config(trusted_only=True)
         matrix_name = routing_config.get("matrix", "balanced")
 
     if matrix_name not in matrices:
@@ -921,9 +921,19 @@ def _show_matrix_resolution(
 
     # Show provider summary
     if provider_types:
-        # Find primary provider (first in the list)
-        providers = settings.get_provider_overrides()
-        primary_module = providers[0].get("module", "") if providers else ""
+        # Find primary provider (lowest integer priority number)
+        providers = settings.get_provider_overrides(trusted_only=True)
+
+        def _safe_pri(entry: dict[str, Any]) -> int:
+            cfg = entry.get("config")
+            if isinstance(cfg, dict):
+                pri = cfg.get("priority")
+                if isinstance(pri, int) and not isinstance(pri, bool):
+                    return pri
+            return 100
+
+        primary = min(providers, key=_safe_pri) if providers else {}
+        primary_module = primary.get("module", "") if isinstance(primary, dict) else ""
         primary_type = primary_module.removeprefix("provider-")
 
         provider_display = []
@@ -1051,7 +1061,7 @@ def routing_manage_loop(settings: AppSettings, scope: Scope = "global") -> Scope
     current_scope: Scope = scope
     while True:
         # 1. Show active matrix name
-        routing_config = settings.get_routing_config()
+        routing_config = settings.get_routing_config(trusted_only=True)
         active_matrix = routing_config.get("matrix", "balanced")
         console.print(f"\n  Active Routing Matrix: [bold]{active_matrix}[/bold]\n")
         print_scope_indicator(console, settings, current_scope)
@@ -1320,7 +1330,7 @@ def _get_provider_names(settings: AppSettings) -> list[str]:
     saved matrix (see ``save_custom_matrix()``) can address the exact
     instance via ``find_provider_by_type()``'s instance-ID mode.
     """
-    providers = settings.get_provider_overrides()
+    providers = settings.get_provider_overrides(trusted_only=True)
 
     # Count instances per module type first so ambiguous (multi-instance)
     # types can be told apart from the common single-instance case.
@@ -1364,7 +1374,7 @@ def _resolve_provider_module(provider_selector: str, settings: AppSettings) -> s
     settings entry is found (preserves prior behavior for callers without a
     matching provider override, e.g. defaults with no explicit config).
     """
-    for p in settings.get_provider_overrides():
+    for p in settings.get_provider_overrides(trusted_only=True):
         module = p.get("module", "")
         if not module:
             continue
@@ -1396,7 +1406,9 @@ def _get_provider_config(
     Delegates matching (including ambiguous-instance priority tie-break) to
     the shared resolve_provider_entry() -- see provider_manager.py.
     """
-    entry = resolve_provider_entry(settings.get_provider_overrides(), provider_name)
+    entry = resolve_provider_entry(
+        settings.get_provider_overrides(trusted_only=True), provider_name
+    )
     if entry is None:
         return None
     return entry.get("config", {})
@@ -1714,7 +1726,7 @@ def _pick_base_matrix(
     """
     import copy
 
-    routing_config = settings.get_routing_config()
+    routing_config = settings.get_routing_config(trusted_only=True)
     active_matrix = routing_config.get("matrix", "balanced")
 
     # Custom matrices live under ~/.amplifier/routing/

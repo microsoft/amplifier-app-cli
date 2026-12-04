@@ -81,7 +81,7 @@ def _configured_provider_modules(
     modules = [active_module_id]
 
     try:
-        configured = config.get_provider_overrides()
+        configured = config.get_provider_overrides(trusted_only=True)
     except Exception as e:  # pragma: no cover - defensive, settings are best-effort
         logger.debug(f"Could not read configured providers: {e}")
         return modules
@@ -135,7 +135,7 @@ def check_first_run() -> bool:
     """
     config = create_config_manager()
     provider_mgr = ProviderManager(config)
-    current_provider = provider_mgr.get_current_provider()
+    current_provider = provider_mgr.get_current_provider(trusted_only=True)
 
     logger.debug(
         f"check_first_run: current_provider={current_provider.module_id if current_provider else None}"
@@ -302,7 +302,7 @@ def prompt_first_run_init(console_arg: Console) -> bool:
         settings = _get_settings()
         provider_manage_loop(settings, scope="global")
         # Check if a provider was actually added
-        providers = settings.get_provider_overrides()
+        providers = settings.get_provider_overrides(trusted_only=True)
         return len(providers) > 0
     console_arg.print()
     console_arg.print("[yellow]Setup skipped.[/yellow] To configure later, run:")
@@ -461,18 +461,17 @@ def init_dashboard_loop(settings: AppSettings, scope: Scope = "global") -> None:
         console.print()
 
         # 1. Display provider summary table (condensed)
-        providers = settings.get_provider_overrides()
+        providers = settings.get_provider_overrides(trusted_only=True)
         if not providers:
             console.print("  [yellow]No providers configured.[/yellow]\n")
         else:
-            # Build source map: which scope contributed each provider
-            source_map: dict[str, str] = {}
-            for check_scope in ("local", "project", "global"):
-                scope_providers = settings.get_scope_provider_overrides(check_scope)  # type: ignore[arg-type]
-                for p in scope_providers:
-                    key = _provider_key(p)
-                    if key and key not in source_map:
-                        source_map[key] = check_scope
+            from .provider import (
+                _build_trusted_provider_source_map,
+                _effective_priority,
+            )
+
+            # Build source map matching trusted runtime rules
+            source_map = _build_trusted_provider_source_map(settings)
 
             table = Table(title="Providers")
             table.add_column("Name/ID", style="cyan")
@@ -481,11 +480,7 @@ def init_dashboard_loop(settings: AppSettings, scope: Scope = "global") -> None:
             table.add_column("Source", style="dim")
 
             # Find min priority for star marker
-            priorities = []
-            for p in providers:
-                config = p.get("config", {})
-                pri = config.get("priority", 100) if isinstance(config, dict) else 100
-                priorities.append(pri)
+            priorities = [_effective_priority(p) for p in providers]
             min_priority = min(priorities) if priorities else 0
 
             for p in providers:
@@ -497,7 +492,7 @@ def init_dashboard_loop(settings: AppSettings, scope: Scope = "global") -> None:
                     if isinstance(config, dict)
                     else "-"
                 )
-                pri = config.get("priority", 100) if isinstance(config, dict) else 100
+                pri = _effective_priority(p)
 
                 is_primary = pri == min_priority
                 name_col = f"★ {display}" if is_primary else f"  {display}"
@@ -508,7 +503,7 @@ def init_dashboard_loop(settings: AppSettings, scope: Scope = "global") -> None:
             console.print(table)
 
         # 2. Display routing summary (condensed resolution)
-        routing_config = settings.get_routing_config()
+        routing_config = settings.get_routing_config(trusted_only=True)
         active_matrix = routing_config.get("matrix", "balanced")
         console.print(f"  Routing: [bold]{active_matrix}[/bold]")
 
@@ -581,7 +576,7 @@ def init_cmd() -> None:
     settings = _get_settings()
 
     # First-run: if no providers, go straight to provider manage
-    providers = settings.get_provider_overrides()
+    providers = settings.get_provider_overrides(trusted_only=True)
     if not providers:
         console.print(
             "\n  [yellow]No providers configured. Let's set one up:[/yellow]\n"

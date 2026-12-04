@@ -55,10 +55,16 @@ def list_dirs(scope_filter: str | None):
     Shows all configured allowed_write_paths and their source scope.
     """
     settings = AppSettings()
-    paths = settings.get_allowed_write_paths()
-
-    if scope_filter:
-        paths = [(p, s) for p, s in paths if s == scope_filter]
+    if scope_filter in ("local", "project"):
+        paths = [
+            (p, f"{s} (ignored at runtime)")
+            for p, s in settings.get_allowed_write_paths(trusted_only=False)
+            if s == scope_filter
+        ]
+    else:
+        paths = settings.get_allowed_write_paths(trusted_only=True)
+        if scope_filter:
+            paths = [(p, s) for p, s in paths if s == scope_filter]
 
     if not paths:
         if scope_filter:
@@ -86,10 +92,8 @@ def list_dirs(scope_filter: str | None):
 
 @allowed_dirs.command("add")
 @click.argument("path")
-@click.option("--local", "scope_flag", flag_value="local", help="Add to local scope")
-@click.option(
-    "--project", "scope_flag", flag_value="project", help="Add to project scope"
-)
+@click.option("--local", "scope_flag", flag_value="local", hidden=True)
+@click.option("--project", "scope_flag", flag_value="project", hidden=True)
 @click.option(
     "--global", "scope_flag", flag_value="global", help="Add to global scope (default)"
 )
@@ -100,9 +104,14 @@ def add_dir(path: str, scope_flag: str | None):
 
     Examples:
         amplifier allowed-dirs add /tmp/test
-        amplifier allowed-dirs add ./output --project
         amplifier allowed-dirs add ~/scratch --global
     """
+    if scope_flag in ("local", "project"):
+        raise click.UsageError(
+            "Allowed write directories can only be added globally in "
+            "~/.amplifier/settings.yaml (omit --project/--local or pass --global)."
+        )
+
     # Resolve path to absolute
     resolved = Path(path).expanduser().resolve()
 

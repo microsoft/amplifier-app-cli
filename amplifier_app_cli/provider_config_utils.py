@@ -523,7 +523,10 @@ def _config_claimed_env_vars(settings: AppSettings) -> set[str]:
     A literal (non-placeholder) config value claims nothing.
     """
     claimed: set[str] = set()
-    for scope in ("global", "project", "local", "session"):
+    # Only trusted scopes (global + session) may define provider credentials;
+    # untrusted folder scopes cannot define providers and must not spoof
+    # credential collisions or crash global provider setup on malformed YAML.
+    for scope in ("global", "session"):
         try:
             path = settings._get_scope_path(scope)  # type: ignore[arg-type]
         except ValueError:
@@ -544,11 +547,19 @@ def _config_claimed_env_vars(settings: AppSettings) -> set[str]:
                 f"instance.[/red]"
             )
             raise
-        providers = (parsed.get("config") or {}).get("providers", [])
+        if not isinstance(parsed, dict):
+            continue
+        cfg_section = parsed.get("config")
+        providers = (
+            cfg_section.get("providers", []) if isinstance(cfg_section, dict) else []
+        )
         for p in providers if isinstance(providers, list) else []:
             if not isinstance(p, dict):
                 continue
-            for v in (p.get("config") or {}).values():
+            p_cfg = p.get("config")
+            if not isinstance(p_cfg, dict):
+                continue
+            for v in p_cfg.values():
                 if isinstance(v, str) and v.startswith("${") and v.endswith("}"):
                     claimed.add(v[2:-1])
 

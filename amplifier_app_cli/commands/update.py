@@ -1073,7 +1073,7 @@ async def _check_all_bundle_status() -> dict[str, "BundleStatus"]:
     registry = BundleRegistry(home=get_amplifier_home(), persist=False)
     discovery = AppBundleDiscovery(registry=registry)
     settings = AppSettings()
-    bundle_overrides = settings.get_bundle_sources()
+    bundle_overrides = settings.get_bundle_sources(trusted_only=True)
     if bundle_overrides:
         from ..lib.bundle_loader.prepare import _build_include_source_resolver
 
@@ -1200,7 +1200,7 @@ async def _check_all_bundle_status() -> dict[str, "BundleStatus"]:
     # Scoped to the root URIs deliberately: two app entries that share a repo
     # are both things the user asked for by name, and stay independent.
     root_bases = {_strip_uri_fragment(uri) for uri in checked_uris}
-    for configured_source in settings.get_app_bundles():
+    for configured_source in settings.get_app_bundles(trusted_only=True):
         if (
             not isinstance(configured_source, str)
             or not configured_source.strip()
@@ -1240,14 +1240,15 @@ async def _check_all_bundle_status() -> dict[str, "BundleStatus"]:
     from ..utils.include_graph import collect_declared_module_sources
 
     # Match runtime/config.py: general sources < module override < providers.
+    # SECURITY: trusted_only=True so a cloned repo cannot inject git URLs into `amplifier update`.
     provider_sources = {
         provider["module"]: provider["source"]
-        for provider in settings.get_provider_overrides()
+        for provider in settings.get_provider_overrides(trusted_only=True)
         if isinstance(provider, dict) and "module" in provider and "source" in provider
     }
     overrides = {
-        **settings.get_module_sources(),
-        **settings.get_source_overrides(),
+        **settings.get_module_sources(trusted_only=True),
+        **settings.get_source_overrides(trusted_only=True),
         **provider_sources,
     }
     labels = _bundle_display_names(seeds)
@@ -1366,7 +1367,7 @@ async def _check_transitive_bundle_status(
     if registry is None:
         registry = BundleRegistry(home=get_amplifier_home(), persist=False)
         AppBundleDiscovery(registry=registry)
-    bundle_overrides = AppSettings().get_bundle_sources()
+    bundle_overrides = AppSettings().get_bundle_sources(trusted_only=True)
     if bundle_overrides:
         from ..lib.bundle_loader.prepare import _build_include_source_resolver
 
@@ -1512,10 +1513,7 @@ async def _get_file_bundle_status(
 
 def _get_active_bundle_name() -> str | None:
     """Get the name of the currently active bundle, if any."""
-    config_manager = create_config_manager()
-    merged = config_manager.get_merged_settings()
-    bundle_settings = merged.get("bundle", {})
-    return bundle_settings.get("active") if isinstance(bundle_settings, dict) else None
+    return create_config_manager().get_active_bundle()
 
 
 def _create_local_package_table(packages: list[dict], title: str) -> Table | None:

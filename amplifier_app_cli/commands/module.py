@@ -245,12 +245,8 @@ def module_show(module_name: str, compact: bool, detailed: bool, fmt: str):
 @module.command("add")
 @click.argument("module_id")
 @click.option("--source", "-s", help="Source URI (git+https://... or file path)")
-@click.option(
-    "--local", "scope_flag", flag_value="local", help="Add locally (just you)"
-)
-@click.option(
-    "--project", "scope_flag", flag_value="project", help="Add for project (team)"
-)
+@click.option("--local", "scope_flag", flag_value="local", hidden=True)
+@click.option("--project", "scope_flag", flag_value="project", hidden=True)
 @click.option(
     "--global", "scope_flag", flag_value="global", help="Add globally (all projects)"
 )
@@ -295,6 +291,12 @@ def module_add(module_id: str, source: str | None, scope_flag: str | None):
         )
         console.print("  amplifier module add tool-jupyter")
         return
+
+    if scope_flag in ("local", "project"):
+        raise click.UsageError(
+            "Modules can only be added globally in ~/.amplifier/settings.yaml "
+            "(omit --project/--local or pass --global)."
+        )
 
     config_manager = create_config_manager()
 
@@ -864,8 +866,8 @@ def override_group():
 @click.option(
     "--scope",
     type=click.Choice(["local", "project", "global"]),
-    default="project",
-    help="Where to save the override (default: project)",
+    default="global",
+    help="Where to save the override (default: global; folder scopes are not supported)",
 )
 def override_set(
     module_id: str, source: str | None, config: tuple[str, ...], scope: str
@@ -885,6 +887,12 @@ def override_set(
     import json
 
     from ..lib.settings import AppSettings
+
+    if scope in ("local", "project"):
+        raise click.UsageError(
+            "Module overrides can only be saved globally in "
+            "~/.amplifier/settings.yaml (omit --scope project/local or pass --scope global)."
+        )
 
     if not source and not config:
         console.print("[red]Error:[/red] Must specify --source and/or --config")
@@ -993,7 +1001,14 @@ def override_list(scope: str, compact: bool, detailed: bool, fmt: str):
     from ..lib.settings import AppSettings
 
     settings = AppSettings()
-    overrides = settings.get_module_overrides()
+    if scope == "all":
+        overrides = settings.get_module_overrides(trusted_only=True)
+    else:
+        raw_scope = settings._read_scope(cast(ScopeType, scope))
+        raw_overrides = (
+            raw_scope.get("overrides") if isinstance(raw_scope, dict) else {}
+        )
+        overrides = raw_overrides if isinstance(raw_overrides, dict) else {}
 
     if not overrides:
         console.print("[dim]No module overrides configured[/dim]")
