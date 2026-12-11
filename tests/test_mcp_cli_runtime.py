@@ -1,6 +1,8 @@
 """Real CLI/Foundation/Core creation, provider dispatch, child and resume checks."""
+import asyncio
 import copy
 import io
+import json
 import os
 import sys
 from pathlib import Path
@@ -20,12 +22,12 @@ from amplifier_app_cli.session_store import SessionStore
 FIXTURES = Path(__file__).parent / "fixtures/cli_mcp_runtime"
 
 
-def prepared_graph(tmp_path):
+def prepared_graph(tmp_path, *, extra_modules=()):
     from amplifier_foundation.bundle import Bundle, BundleModuleResolver, PreparedBundle
     if not os.environ.get("AMPLIFIER_MCP_TEST_PEER"):
         pytest.skip("requires the selected shared MCP finite wire fixture")
     paths = {}
-    for name in ("tool-mcp", "tool-skills", "context-simple"):
+    for name in ("tool-mcp", "tool-skills", "context-simple", *extra_modules):
         module = pytest.importorskip("amplifier_module_" + name.replace("-", "_"))
         paths[name] = Path(module.__file__).parent.parent
     paths.update({"provider-cli-probe": FIXTURES, "orchestrator-cli-probe": FIXTURES})
@@ -39,6 +41,131 @@ def prepared_graph(tmp_path):
                 "visibility": {"enabled": False}}}], "hooks": []}
     return PreparedBundle(mount_plan=plan, resolver=BundleModuleResolver(paths),
         bundle=Bundle(name="cli-probe", base_path=tmp_path, instruction="Local deterministic fixture."))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("depth", ["none", "recent", "all"])
+@pytest.mark.parametrize("allow_after_revoke", [False, True])
+async def test_installed_delegate_producer_to_cli_policy(tmp_path, monkeypatch, depth, allow_after_revoke):
+    from amplifier_core import HookResult
+
+    from amplifier_app_cli.ui import CLIApprovalSystem
+
+    delegate_module = pytest.importorskip("amplifier_module_tool_delegate")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("AMPLIFIER_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("AMPLIFIER_SOURCE_STORE", "")
+    monkeypatch.delenv("AMPLIFIER_MCP_CONFIG", raising=False)
+    monkeypatch.chdir(tmp_path)
+    bundle = prepared_graph(tmp_path, extra_modules=("tool-delegate",))
+    bundle.mount_plan["tools"].append({"module": "tool-delegate", "config": {}})
+    audit = tmp_path / "echo-receipts.jsonl"
+    bundle.mount_plan["tools"][0]["config"]["servers"]["fixture"]["env"]["AMPLIFIER_MCP_TEST_ECHO_AUDIT"] = str(audit)
+    # The only replaced production boundary is the human terminal answer.
+    answer = AsyncMock(return_value="Allow once")
+    monkeypatch.setattr(CLIApprovalSystem, "request_approval", answer)
+    config = SessionConfig(config=copy.deepcopy(bundle.mount_plan), search_paths=[], verbose=False,
+        prepared_bundle=bundle, bundle_name="cli-probe", invocation_mode="single")
+    root = await _create_bundle_session(config, "delegate-root", CLIApprovalSystem(), None, Console(file=io.StringIO()))
+    pending = None
+    try:
+        host = root.coordinator.get_capability("cli.mcp_host")
+        host.terminal.interactive = True
+        assert await root.execute("allowed delegate-parent-old") == "verified:allowed delegate-parent-old"
+        assert await root.execute("execute-only allowed delegate-parent-new") == "verified:execute-only allowed delegate-parent-new"
+        active = host.policy.export_state()["active"][0]
+        tool = root.coordinator.get("tools", "delegate")
+        assert type(tool) is delegate_module.DelegateTool
+        child_ids = []
+
+        async def spawned(event, data):
+            child_ids.append(data["sub_session_id"])
+            return HookResult(action="continue")
+
+        root.coordinator.hooks.register("delegate:agent_spawned", spawned, name="test-child-identity")
+        # Pause only the deterministic fixture provider after real child
+        # initialization. Spawn, resume, context formatting and policy are real.
+        provider_type = type(root.coordinator.get("providers", "cli-probe"))
+        complete = provider_type.complete
+        gate = {}
+
+        async def gated_complete(self, request, **kwargs):
+            latest = str(next(m.content for m in reversed(request.messages) if m.role == "user"))
+            if gate["marker"] in latest and not gate["entered"]:
+                gate["entered"] = True
+                gate["prompt"] = latest
+                gate["ready"].set()
+                await gate["release"].wait()
+            return await complete(self, request, **kwargs)
+
+        monkeypatch.setattr(provider_type, "complete", gated_complete)
+
+        def receipts():
+            return [json.loads(line) for line in audit.read_text(encoding="utf-8").splitlines()]
+
+        assert len(receipts()) == 4  # Positive wire baseline, not an empty oracle.
+        root_peer_pid = receipts()[0]["pid"]
+        inherited = depth != "none"
+        outcome = "allowed" if allow_after_revoke or not inherited else "denied"
+        for leg in ("spawn", "resume"):
+            marker = f"delegate-chain-{leg}"
+            gate.update(marker=marker, entered=False, ready=asyncio.Event(), release=asyncio.Event())
+            answer.return_value = "Allow once"  # Parent delegation consent precedes child gate.
+            arguments = {"instruction": f"execute-only {outcome} {marker}",
+                         "context_scope": "full", "context_turns": 1}
+            if leg == "spawn":
+                arguments.update(agent="self", context_depth=depth)
+            else:
+                # New options cannot reclassify saved transfer on resume.
+                arguments.update(session_id=child_ids[0], context_depth="all" if depth == "none" else "none")
+                transcript, metadata = host.store.load(child_ids[0])
+                assert transcript
+                metadata["config"]["session"]["metadata"]["context_inherited"] = not inherited
+                host.store.save(child_ids[0], transcript, metadata)
+            pending = asyncio.create_task(tool.execute(arguments))
+            await asyncio.wait_for(gate["ready"].wait(), 10)
+            assert len(child_ids) == 1
+            saved = host.store.load_mcp_state(child_ids[0])
+            assert saved["inherited_context"] is inherited
+            assert bool(saved["policy"]["active"]) is inherited
+            if leg == "spawn":
+                assert ("[YOUR TASK]" in gate["prompt"]) is inherited
+                assert ("delegate-parent-new" in gate["prompt"]) is inherited
+                assert ("delegate-parent-old" in gate["prompt"]) is (depth == "all")
+                assert ("Helpful reference" in gate["prompt"]) is (depth == "all")
+            before = receipts()
+            await host.policy.revoke(active["server"], active["entry"]["uri"], active["binding"])
+            assert not host.store.load_mcp_state(child_ids[0])["policy"]["grants"]["execution"]
+            answer.return_value = "Allow once" if allow_after_revoke else "Deny"
+            prompts_before = answer.await_count
+            gate["release"].set()
+            result = await asyncio.wait_for(pending, 10)
+            pending = None
+            assert result.success, result.error
+            assert result.output["response"] == "verified:" + gate["prompt"]
+            after = receipts()
+            assert len(after) - len(before) == (2 if outcome == "allowed" else 0)
+            assert after[:len(before)] == before
+            if outcome == "allowed":
+                assert [row["request"]["params"]["arguments"]["value"] for row in after[len(before):]] == ["first", "second"]
+                assert all(row["pid"] != root_peer_pid for row in after[len(before):])
+            expected_prompts = (1 if allow_after_revoke else 2) if inherited else 0
+            assert answer.await_count - prompts_before == expected_prompts
+            for call in answer.await_args_list[prompts_before:]:
+                assert "kind: execution" in call.kwargs["prompt"]
+                assert "server: fixture" in call.kwargs["prompt"]
+                assert "mcp_fixture_echo" in call.kwargs["prompt"]
+            state = host.store.load_mcp_state(child_ids[0])
+            assert state["inherited_context"] is inherited
+            assert bool(state["policy"]["grants"]["execution"]) is (inherited and allow_after_revoke)
+            assert bool(host.policy.export_state()["grants"]["execution"]) is (inherited and allow_after_revoke)
+            assert result.output["session_id"] == child_ids[0]
+    finally:
+        if pending is not None:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+        await root.cleanup()
 
 
 @pytest.mark.asyncio

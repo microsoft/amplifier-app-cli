@@ -4,6 +4,7 @@ import json
 import os
 import runpy
 import sys
+from pathlib import Path
 
 Peer = runpy.run_path(os.environ["AMPLIFIER_MCP_TEST_PEER"])["Peer"]
 ROOT = "skill://demo/SKILL.md"
@@ -17,6 +18,12 @@ ENTRY = {"uri": ROOT, "frontmatter": {"name": "demo", "description": "Demo"},
 class SkillsPeer(Peer):
     def handle(self, request):
         method = request.get("method")
+        audit = os.environ.get("AMPLIFIER_MCP_TEST_ECHO_AUDIT")
+        if audit and method == "tools/call" and request["params"]["name"] == "echo":
+            # Test-owned receipt at the server boundary, independent of policy
+            # return values or provider assertions; never enabled by default.
+            with Path(audit).open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps({"pid": os.getpid(), "request": request}) + "\n")
         data = None
         if method == "skills/list":
             data = {"skills": [ENTRY]}

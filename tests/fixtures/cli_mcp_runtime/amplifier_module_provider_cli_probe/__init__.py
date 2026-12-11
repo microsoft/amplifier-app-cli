@@ -19,8 +19,11 @@ class ProbeProvider:
     async def complete(self, request, **kwargs):
         last_user = max(i for i, m in enumerate(request.messages) if m.role == "user")
         prompt = str(request.messages[last_user].content)
+        # Inherited parent text can mention a different expected outcome. Only
+        # the current finite fixture task selects this provider's assertions.
+        task_prompt = prompt.rsplit("[YOUR TASK]\n", 1)[-1]
         prior = [m for m in request.messages[last_user + 1:] if m.role == "tool"]
-        only = "execute-only" in prompt
+        only = "execute-only" in task_prompt
         calls = ([("load_skill", {"server": "fixture", "uri": "skill://demo/SKILL.md"}),
                   ("load_skill", {"skill_name": "mcp:fixture:skill://demo/SKILL.md", "resource": "references/help.md"})]
                  if not only else [])
@@ -36,7 +39,9 @@ class ProbeProvider:
                 else:
                     assert "Helpful reference" in json.dumps(result)
             else:
-                assert result["success"] is ("allowed" in prompt), result
+                assert result["success"] is ("allowed" in task_prompt), result
+                if "delegate-chain-" in task_prompt and "denied" in task_prompt:
+                    assert "execution consent declined" in result["error"]["message"], result
         usage = Usage(input_tokens=1, output_tokens=1, total_tokens=2)
         if len(prior) == len(calls):
             return ChatResponse(content=[TextBlock(text="verified:" + prompt)], usage=usage)
