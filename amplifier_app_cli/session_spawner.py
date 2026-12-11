@@ -1333,7 +1333,13 @@ async def spawn_sub_session(
     # Now the resolver is available for loading modules with source: directives
     from amplifier_app_cli.mcp_host import before_initialize as initialize_mcp
 
-    await initialize_mcp(child_session, parent_session=parent_session)
+    # tool-delegate embeds filtered context in instruction, not parent_messages.
+    # Its host-only carrier reports actual transfer, never requested depth. Do
+    # not read merged config here: agent/root metadata may contain an old value.
+    await initialize_mcp(
+        child_session, parent_session=parent_session,
+        context_inherited=(session_metadata or {}).get("context_inherited"),
+    )
     await child_session.initialize()
 
     # === Issue #233 fix: propagate runtime_skill_overlay capability ===

@@ -104,8 +104,14 @@ the CLI asks for explicit content-bound consent at first execution and reuses it
 while the source/account/manifest binding remains valid. Same-origin companions
 remain ordinary reads; cross-origin resources require per-call consent. Policy
 state lives beside native session data, not in model messages or telemetry.
-In-process children inherit active origins and shared revocation. Cold children
-and transcript forks retain origins but require fresh execution consent.
+In-process children that receive parent context inherit active origins and shared
+revocation. The spawn adapter consumes the producer's host-only
+`session_metadata.context_inherited` boolean, not requested depth or model text;
+an explicit `false` starts independent policy. Missing or malformed legacy signals
+retain conservative parent scope. The original transfer decision is saved
+privately and never recomputed from a resumed child's own transcript or options.
+Cold context-inheriting children and transcript forks retain origins but require
+fresh execution consent.
 
 These adapters do not add a general sandbox for arbitrary Python extensions.
 Unknown executors and active-skill subprocess delegation are refused until an

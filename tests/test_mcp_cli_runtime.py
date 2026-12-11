@@ -105,6 +105,56 @@ async def test_actual_root_child_and_resume_with_ignoring_hook_loop(tmp_path, mo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("carrier", [True, False, None, "false", 0])
+async def test_spawn_context_carrier_and_saved_resume_witness(tmp_path, monkeypatch, carrier):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("AMPLIFIER_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("AMPLIFIER_SOURCE_STORE", "")
+    monkeypatch.delenv("AMPLIFIER_MCP_CONFIG", raising=False)
+    monkeypatch.chdir(tmp_path)
+    bundle = prepared_graph(tmp_path)
+    # Agent/config metadata is not the host's context-transfer witness.
+    bundle.mount_plan["session"]["metadata"] = {"context_inherited": False}
+    config = SessionConfig(config=copy.deepcopy(bundle.mount_plan), search_paths=[], verbose=False,
+        prepared_bundle=bundle, bundle_name="cli-probe", invocation_mode="single")
+    root = await _create_bundle_session(config, "carrier-root", None, None, Console(file=io.StringIO()))
+    try:
+        assert await root.execute("denied") == "verified:denied"
+        host = root.coordinator.get_capability("cli.mcp_host")
+        inherited = carrier is not False  # Missing/malformed legacy signals cannot opt out.
+        outcome = "denied" if inherited else "allowed"
+        metadata = {} if carrier is None else {"context_inherited": carrier}
+        spawn = root.coordinator.get_capability("session.spawn")
+        child = await spawn(agent_name="self", instruction=f"execute-only {outcome}",
+            parent_session=root, agent_configs={}, sub_session_id="carrier-child",
+            session_metadata=metadata)
+        assert child["output"] == f"verified:execute-only {outcome}"
+        state = host.store.load_mcp_state("carrier-child")
+        assert state["inherited_context"] is inherited
+        assert bool(state["policy"]["active"]) is inherited
+        # Opposite metadata on resume must not reclassify the child's original
+        # transfer (nor may its now nonempty transcript imply inheritance).
+        saved_metadata = host.store.get_metadata("carrier-child")
+        saved_metadata["config"]["session"]["metadata"]["context_inherited"] = not inherited
+        host.store.save("carrier-child", host.store.load("carrier-child")[0], saved_metadata)
+        resume = root.coordinator.get_capability("session.resume")
+        again = await resume("carrier-child", f"execute-only {outcome}")
+        assert again["output"] == f"verified:execute-only {outcome}"
+        assert host.store.load_mcp_state("carrier-child")["inherited_context"] is inherited
+        if not inherited:
+            # Clean transfer is not an exemption: a later child-owned skill
+            # activation still enforces consent, independently of the parent.
+            loaded = await resume("carrier-child", "denied")
+            assert loaded["output"] == "verified:denied"
+            assert host.store.load_mcp_state("carrier-child")["policy"]["active"]
+            assert not host.store.load_mcp_state("carrier-child")["inherited_context"]
+            assert (await resume("carrier-child", "execute-only denied"))["output"] == "verified:execute-only denied"
+    finally:
+        await root.cleanup()
+
+
+@pytest.mark.asyncio
 async def test_normal_cli_entry_restores_transcript_and_policy_before_dispatch(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))

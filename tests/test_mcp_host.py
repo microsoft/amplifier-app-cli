@@ -236,3 +236,44 @@ async def test_restored_fork_keeps_no_grant_flag_on_second_resume(tmp_path):
         assert not fork.coordinator.get_capability("mcp.skills_policy").export_state()["grants"]["execution"]
         await fork.cleanup()
     await root.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("inherited", [True, False])
+async def test_private_transfer_witness_controls_cold_resume(tmp_path, inherited):
+    installed_graph()
+    from amplifier_module_tool_skills.mcp_policy import ToolEffect
+
+    store = SessionStore(tmp_path)
+    root = session()
+    await before_initialize(root, store=store)
+    await activate(root)
+    child = session(sid="witness-child", parent="root")
+    await before_initialize(child, parent_session=root, store=store, context_inherited=inherited)
+    child_policy, _, client = await activate(child)
+    child_policy.request_consent = AsyncMock(return_value=True)
+    await child_policy.guard_tool("executor", {}, effect=ToolEffect("execute"))
+    assert store.load_mcp_state("witness-child")["policy"]["grants"]["execution"]
+    await child.cleanup()
+    cold = session(sid="witness-child", parent="root")
+    # A supplied new option is not authority to reinterpret saved context.
+    await before_initialize(cold, store=store, context_inherited=not inherited)
+    cold.coordinator.register_capability("mcp.skills_clients", {"docs": client})
+    restored = cold.coordinator.get_capability("mcp.skills_policy").export_state()
+    assert restored["active"]
+    assert bool(restored["grants"]["execution"]) is not inherited
+    assert store.load_mcp_state("witness-child")["inherited_context"] is inherited
+    await cold.cleanup()
+    await root.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_malformed_private_transfer_witness_is_not_clean_context(tmp_path):
+    installed_graph()
+    store = SessionStore(tmp_path)
+    store.save_mcp_state("malformed", {"inherited_context": "false"})
+    child = session(sid="malformed", parent="root")
+    with pytest.raises(ValueError, match="context-transfer witness"):
+        await before_initialize(child, store=store)
+    assert child.coordinator.get_capability("mcp.skills_policy") is None
+    await child.cleanup()

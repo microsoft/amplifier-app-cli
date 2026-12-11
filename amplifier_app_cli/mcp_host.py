@@ -154,7 +154,8 @@ def _selected(config, name):
     return any(isinstance(e, dict) and e.get("module") == name for e in config.get("tools", []))
 
 
-async def before_initialize(session, *, parent_session=None, store=None, console=None):
+async def before_initialize(session, *, parent_session=None, store=None, console=None,
+                            context_inherited: bool | None = None):
     """Install before *any* tools mount, for roots, resumed roots and children."""
     coordinator = session.coordinator
     config = coordinator.config
@@ -177,7 +178,19 @@ async def before_initialize(session, *, parent_session=None, store=None, console
     terminal = TerminalMCP(coordinator, console=console, lock=parent.terminal.lock if parent else None,
                            interactive=parent.terminal.interactive if parent else None)
     host = MCPHost(session, store, terminal)
-    host.inherited_context = bool(saved.get("inherited_context") or session.parent_id)
+    if "inherited_context" in saved:
+        # A resumed child's own transcript is necessarily nonempty. Neither it
+        # nor new options/config metadata can redefine the original transfer.
+        if type(saved["inherited_context"]) is not bool:
+            raise ValueError("Invalid private MCP context-transfer witness")
+        host.inherited_context = saved["inherited_context"]
+    else:
+        # Only the fresh spawn adapter supplies this host-produced boolean.
+        # Missing/malformed legacy signals retain conservative parent scope.
+        host.inherited_context = (
+            context_inherited if type(context_inherited) is bool
+            else bool(session.parent_id or parent_session is not None)
+        )
     if selected_mcp:
         await _load_selected(coordinator, "tool-mcp")
         coordinator.register_capability("mcp.interactions", terminal.handlers)
@@ -189,7 +202,7 @@ async def before_initialize(session, *, parent_session=None, store=None, console
                                   save_state=host.save_policy,
                                   initial_state=saved.get("policy"),
                                   reuse_grants=not host.inherited_context)
-        if parent and parent.policy:
+        if parent and parent.policy and host.inherited_context:
             if saved.get("policy"):
                 await host.policy.reconnect_parent(parent.policy)
             else:
@@ -206,7 +219,7 @@ class MCPHost:
     def __init__(self, session, store, terminal):
         self.session, self.store, self.terminal = session, store, terminal
         self.policy = None
-        self.inherited_context = bool(session.parent_id)
+        self.inherited_context = False
 
     async def save_policy(self, snapshot):
         self.store.save_mcp_state(self.session.session_id, {
