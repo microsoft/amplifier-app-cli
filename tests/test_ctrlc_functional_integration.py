@@ -188,12 +188,11 @@ def _child_main(scenario: str, result_path: str, ready_path: str) -> None:
 
         stop_event = asyncio.Event()
 
-        class _FakeArbiter:
-            approval_active = False
+        from amplifier_app_cli.stdin_arbiter import StdinArbiter
 
         manager = SteeringInputManager(
             steer_cap=lambda text: None,
-            arbiter=_FakeArbiter(),
+            arbiter=StdinArbiter(),
             stop_event=stop_event,
             console=_RecordingConsole(),
             session=_FakeSession(cancellation),

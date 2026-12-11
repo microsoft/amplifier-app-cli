@@ -321,11 +321,14 @@ async def create_session_from_bundle(
     )
 
     # Create session with BundleModuleResolver automatically mounted
+    from .mcp_host import before_initialize as initialize_mcp
+
     session: AmplifierSession = await prepared.create_session(
         session_id=session_id,
         approval_system=approval_system,
         display_system=display_system,
         session_cwd=Path.cwd(),  # CLI uses CWD for local @-mentions
+        before_initialize=initialize_mcp,
     )
 
     return session

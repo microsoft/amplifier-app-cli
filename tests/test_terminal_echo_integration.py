@@ -99,6 +99,7 @@ def _child_main(scenario: str, ready_path: str) -> None:
     from prompt_toolkit.patch_stdout import patch_stdout
 
     from amplifier_app_cli.steering_input import SteeringInputManager
+    from amplifier_app_cli.stdin_arbiter import StdinArbiter
 
     t0 = _time.monotonic()
     logfh = open(LOGFILE, "a")
@@ -124,12 +125,9 @@ def _child_main(scenario: str, ready_path: str) -> None:
         for i in range(n_turns):
             stop_event = asyncio.Event()
 
-            class FakeArbiter:
-                approval_active = False
-
             manager = SteeringInputManager(
                 steer_cap=lambda text: None,
-                arbiter=FakeArbiter(),
+                arbiter=StdinArbiter(),
                 stop_event=stop_event,
                 console=_NullConsole(),
             )
@@ -164,11 +162,7 @@ def _child_main(scenario: str, ready_path: str) -> None:
 
         stop_event = asyncio.Event()
 
-        class FakeArbiter:
-            def __init__(self):
-                self.approval_active = False
-
-        arbiter = FakeArbiter()
+        arbiter = StdinArbiter()
 
         manager = SteeringInputManager(
             steer_cap=lambda text: None,
@@ -198,9 +192,8 @@ def _child_main(scenario: str, ready_path: str) -> None:
                 await asyncio.sleep(0.5)
             elif scenario == "approval_cycle":
                 await asyncio.sleep(0.15)
-                arbiter.approval_active = True
-                await asyncio.sleep(0.2)
-                arbiter.approval_active = False
+                async with arbiter.claim():
+                    await asyncio.sleep(0.2)
                 await asyncio.sleep(0.2)
 
             tasks_before = {

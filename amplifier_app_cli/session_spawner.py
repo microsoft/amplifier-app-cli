@@ -1172,6 +1172,9 @@ async def spawn_sub_session(
     spawn_mode = merged_config.get("spawn_mode")
     if use_subprocess or spawn_mode == "subprocess":
         from amplifier_foundation.subprocess_runner import run_session_in_subprocess
+        from amplifier_app_cli.mcp_host import guard_subprocess
+
+        guard_subprocess(parent_session)
 
         if agent_name == "self":
             logger.warning(
@@ -1328,6 +1331,15 @@ async def spawn_sub_session(
 
     # Initialize child session (mounts modules per merged config)
     # Now the resolver is available for loading modules with source: directives
+    from amplifier_app_cli.mcp_host import before_initialize as initialize_mcp
+
+    # tool-delegate embeds filtered context in instruction, not parent_messages.
+    # Its host-only carrier reports actual transfer, never requested depth. Do
+    # not read merged config here: agent/root metadata may contain an old value.
+    await initialize_mcp(
+        child_session, parent_session=parent_session,
+        context_inherited=(session_metadata or {}).get("context_inherited"),
+    )
     await child_session.initialize()
 
     # === Issue #233 fix: propagate runtime_skill_overlay capability ===
@@ -1456,7 +1468,7 @@ async def spawn_sub_session(
         return await resume_sub_session(
             sub_session_id=sub_session_id,
             instruction=instruction,
-            parent_session=parent_session,
+            parent_session=child_session,
             provider_preferences=provider_preferences,
             model_role=model_role,
         )
@@ -2423,6 +2435,9 @@ async def resume_sub_session(
 
     # Initialize session (mounts modules per config)
     # Now the resolver is available for loading modules with source: directives
+    from amplifier_app_cli.mcp_host import before_initialize as initialize_mcp
+
+    await initialize_mcp(child_session, parent_session=parent_session, store=store)
     await child_session.initialize()
 
     # Mention resolver - restore bundle mappings if available

@@ -339,7 +339,13 @@ async def _get_mounted_tools_from_bundle_async(
     inject_user_providers(_config, prepared_bundle)
 
     # Create session from prepared bundle
-    session = await prepared_bundle.create_session(session_cwd=Path.cwd())
+    from ..mcp_host import before_initialize as initialize_mcp
+    from ..ui import CLIApprovalSystem
+
+    session = await prepared_bundle.create_session(
+        session_cwd=Path.cwd(), before_initialize=initialize_mcp,
+        approval_system=CLIApprovalSystem(),
+    )
     await session.initialize()
 
     try:
@@ -437,7 +443,13 @@ async def _invoke_tool_from_bundle_async(
     inject_user_providers(_config, prepared_bundle)
 
     # Create session from prepared bundle
-    session = await prepared_bundle.create_session(session_cwd=Path.cwd())
+    from ..mcp_host import before_initialize as initialize_mcp
+    from ..ui import CLIApprovalSystem
+
+    session = await prepared_bundle.create_session(
+        session_cwd=Path.cwd(), before_initialize=initialize_mcp,
+        approval_system=CLIApprovalSystem(),
+    )
     await session.initialize()
 
     # Register session spawning (enables tools like recipes to spawn sub-sessions)
