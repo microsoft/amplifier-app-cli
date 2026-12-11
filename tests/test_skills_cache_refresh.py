@@ -1,6 +1,7 @@
 """Tests for skills cache refresh in amplifier update command."""
 
 import json
+import os
 import subprocess
 from unittest.mock import patch
 
@@ -54,8 +55,15 @@ def test_refresh_skills_cache_preserves_positional_arguments(tmp_path, git_url, 
             return subprocess.CompletedProcess(argv, 0, f"{new_sha}\trefs/heads/main\n", "")
         if argv[:2] == ["git", "clone"]:
             assert argv == [
-                "git", "clone", "--depth", "1", "--branch", ref,
-                "--", git_url, str(cached_repo),
+                "git",
+                "clone",
+                "--depth",
+                "1",
+                "--branch",
+                ref,
+                "--",
+                git_url,
+                str(cached_repo),
             ]
             assert not cached_repo.exists()
             cached_repo.mkdir()
@@ -108,6 +116,57 @@ def test_refresh_skills_cache_fresh_and_legacy_entries_are_preserved(tmp_path):
     assert run.call_args.args[0] == ["git", "ls-remote", "--", git_url, "main"]
     assert meta_path.read_text(encoding="utf-8") == metadata
     assert sentinel.read_text(encoding="utf-8") == "unchanged"
+
+
+def test_refresh_skills_cache_with_real_local_git(tmp_path, monkeypatch):
+    """The actual Git subprocesses refresh a local source with a quoted ref."""
+    from amplifier_app_cli.commands.update import _refresh_skills_cache
+
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_TERMINAL_PROMPT", "0")
+    home = tmp_path / "amplifier-home"
+    origin = tmp_path / "local skill source"
+    branch = "topic'quoted"
+
+    def git(*args, cwd=None):
+        return subprocess.run(
+            ["git", *args], cwd=cwd, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    git("init", "--initial-branch", branch, str(origin))
+    content = origin / "SKILL.md"
+    content.write_text("first revision\n", encoding="utf-8")
+    git("add", "SKILL.md", cwd=origin)
+    git(
+        "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+        "commit", "-m", "First revision", cwd=origin,
+    )
+    old_sha = git("rev-parse", "HEAD", cwd=origin)
+    cached_repo = home / "cache" / "skills" / "local-cache"
+    cached_repo.parent.mkdir(parents=True)
+    git("clone", "--branch", branch, "--", str(origin), str(cached_repo))
+    meta_path = cached_repo / ".amplifier_cache_meta.json"
+    meta_path.write_text(
+        json.dumps({"git_url": str(origin), "ref": branch, "commit": old_sha}),
+        encoding="utf-8",
+    )
+    content.write_text("second revision\n", encoding="utf-8")
+    git(
+        "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+        "commit", "-am", "Second revision", cwd=origin,
+    )
+    new_sha = git("rev-parse", "HEAD", cwd=origin)
+
+    with patch("amplifier_app_cli.commands.update.get_amplifier_home", return_value=home):
+        _refresh_skills_cache(Console(quiet=True))
+
+    assert git("rev-parse", "HEAD", cwd=cached_repo) == new_sha
+    assert (cached_repo / "SKILL.md").read_text(encoding="utf-8") == "second revision\n"
+    metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert metadata["git_url"] == str(origin)
+    assert metadata["ref"] == branch
+    assert metadata["commit"] == new_sha
 
 
 def test_refresh_skills_cache_missing_dir_no_error(tmp_path):
