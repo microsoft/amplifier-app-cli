@@ -298,7 +298,9 @@ async def create_initialized_session(
         pass  # CWD may be unavailable in sandboxed/container environments
 
     # Step 3: Create CLI UX systems (app-layer policy)
-    approval_system = CLIApprovalSystem()
+    from .stdin_arbiter import StdinArbiter
+
+    approval_system = CLIApprovalSystem(arbiter=StdinArbiter())
     display_system = CLIDisplaySystem()
 
     # Step 4: Create session (bundle mode only)
@@ -476,7 +478,7 @@ async def create_initialized_session(
     from .approval_provider import CLIApprovalProvider
     from .stdin_arbiter import StdinArbiter
 
-    arbiter = session.coordinator.get_capability("cli.stdin_arbiter") or StdinArbiter()
+    arbiter = session.coordinator.get_capability("cli.stdin_arbiter") or approval_system.arbiter
     session.coordinator.register_capability("cli.stdin_arbiter", arbiter)
 
     register_provider = session.coordinator.get_capability("approval.register_provider")

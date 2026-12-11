@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from functools import partial
 from typing import Any
 
@@ -36,20 +36,17 @@ class TerminalMCP:
         if type(self.approval) is CLIApprovalSystem:
             # Keep prompts off machine-readable stdout without mutating the
             # general hook approval system or sharing its cache.
-            self.approval = CLIApprovalSystem()
+            self.approval = CLIApprovalSystem(
+                arbiter=coordinator.get_capability("cli.stdin_arbiter")
+            )
             self.approval.console = self.console
 
     @asynccontextmanager
     async def input_owner(self):
         async with self.lock:
             arbiter = self.coordinator.get_capability("cli.stdin_arbiter")
-            if arbiter is not None:
-                arbiter.begin_approval()
-            try:
+            async with arbiter.claim() if arbiter is not None else nullcontext():
                 yield
-            finally:
-                if arbiter is not None:
-                    arbiter.end_approval()
 
     async def consent(self, request: dict) -> bool:
         if not self.interactive:
@@ -65,6 +62,8 @@ class TerminalMCP:
             return await self._approve("\n".join(lines))
 
     async def _approve(self, prompt: str) -> bool:
+        from .ui.approval import ApprovalTimeoutError
+
         approval = self.approval
         if approval is None:
             return False
@@ -72,7 +71,7 @@ class TerminalMCP:
             choice = await approval.request_approval(
                 prompt=escape(prompt), options=["Allow once", "Deny"], timeout=60, default="deny"
             )
-        except (TimeoutError, EOFError):
+        except (TimeoutError, ApprovalTimeoutError, EOFError):
             return False
         return choice == "Allow once"
 
@@ -96,7 +95,10 @@ class TerminalMCP:
     async def _read_form(self, schema: dict) -> str:
         from prompt_toolkit import PromptSession
         # A fresh prompt has no history or completion provider. Input is never logged.
-        return await PromptSession().prompt_async("Non-sensitive JSON (blank cancels): ")
+        return await PromptSession().prompt_async(
+            "Non-sensitive JSON (blank cancels): ",
+            handle_sigint=False, set_exception_handler=False,
+        )
 
     async def form(self, server, pending, input_id, params):
         from amplifier_module_tool_mcp.interaction import validate_input
@@ -168,13 +170,28 @@ async def before_initialize(session, *, parent_session=None, store=None, console
         return
     from .session_store import SessionStore
     from .stdin_arbiter import StdinArbiter
+    from .ui import CLIApprovalSystem
+    parent_arbiter = (
+        parent_session.coordinator.get_capability("cli.stdin_arbiter")
+        if parent_session is not None else None
+    )
+    if parent_arbiter is not None:
+        # In-process children share the physical terminal, not a separate
+        # steering reader. Share coordination, never the parent's grants/cache.
+        coordinator.register_capability(
+            "cli.stdin_arbiter", parent_arbiter,
+        )
+    elif coordinator.get_capability("cli.stdin_arbiter") is None:
+        existing = (coordinator.approval_system.arbiter
+                    if type(coordinator.approval_system) is CLIApprovalSystem else None)
+        coordinator.register_capability("cli.stdin_arbiter", existing or StdinArbiter())
+    if type(coordinator.approval_system) is CLIApprovalSystem:
+        coordinator.approval_system.arbiter = coordinator.get_capability("cli.stdin_arbiter")
     store = store or (parent.store if parent else SessionStore())
     saved = store.load_mcp_state(session.session_id)
     # Removing a source on resume cannot remove origins already in the context.
     if not selected_mcp and parent is None and not saved.get("policy"):
         return
-    if coordinator.get_capability("cli.stdin_arbiter") is None:
-        coordinator.register_capability("cli.stdin_arbiter", StdinArbiter())
     terminal = TerminalMCP(coordinator, console=console, lock=parent.terminal.lock if parent else None,
                            interactive=parent.terminal.interactive if parent else None)
     host = MCPHost(session, store, terminal)

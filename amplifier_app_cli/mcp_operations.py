@@ -5,8 +5,10 @@ session; streams close at cleanup without cancelling remote tasks.
 """
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections import deque
+from contextlib import asynccontextmanager
 from dataclasses import asdict, is_dataclass
 from typing import ClassVar
 
@@ -37,8 +39,36 @@ class MCPOperations:
         self.host = host
         self.context = host.session.session_id
         self.streams = {}
+        self._opening = set()
+        self._closing = False
         self.restored = set()
         self.host.session.coordinator.register_cleanup(self.cleanup)
+
+    @staticmethod
+    def _settled(route):
+        # closed is set before close() joins its owned tasks.
+        return (route.closed or route.ended or route.error is not None) and all(
+            task is None or task.done()
+            for task in (getattr(route, "driver", None), getattr(route, "consumer", None))
+        )
+
+    @asynccontextmanager
+    async def _stream_slot(self):
+        if self._closing:
+            raise ValueError("Session observations are closing")
+        settled = [key for key, (route, _) in self.streams.items() if self._settled(route)]
+        # Keep bounded terminal readback without charging it as active capacity.
+        for key in settled[:-32]:
+            del self.streams[key]
+        active = sum(not self._settled(route) for route, _ in self.streams.values())
+        if active + len(self._opening) >= 16:
+            raise ValueError("Close a session stream before opening another")
+        task = asyncio.current_task()
+        self._opening.add(task)  # Reserve before the first awaited admission.
+        try:
+            yield
+        finally:
+            self._opening.discard(task)
 
     def _clients(self):
         return self.host.session.coordinator.get_capability("mcp.skills_clients") or {}
@@ -156,52 +186,56 @@ class MCPOperations:
                 # Uncertain cancellation/update is retained, never retried implicitly.
                 self._save_tasks(server, client)
         elif action == "events_list":
-            output = await client.events_list()
+            output = await client.events_list(cursor=arguments.get("cursor"))
         elif action == "events_poll":
             output = await client.events_poll(arguments["name"], arguments.get("arguments", {}),
                 context=self.context, cursor=arguments.get("cursor"), dispatch_guard=witness)
         else:
-            if len(self.streams) >= 16:
-                raise ValueError("Close a session stream before opening another")
-            queue = deque(maxlen=128)
-            async def event(value):
-                if len(queue) >= queue.maxlen:
-                    raise ValueError("CLI event buffer overflow; observation is incomplete")
-                if is_dataclass(value):
-                    queue.append(asdict(value))
-                else:
-                    queue.append(value)
-            if action == "events_watch":
-                route = await client.events_stream(arguments["name"], arguments.get("arguments", {}),
-                    event, context=self.context, dispatch_guard=witness)
-            else:
-                from amplifier_module_tool_mcp.subscriptions import SubscriptionOptions
-                resource_checks = []
-                if self.host.policy is not None:
-                    for uri in arguments.get("resources", []):
-                        resource_checks.append(await self.host.policy.guard_resource(server, uri))
-
-                def subscription_guard():
-                    witness()
-                    for check in resource_checks:
-                        if check is not None:
-                            check()
-
-                notifications = arguments.get("notifications", [])
-                options = SubscriptionOptions(tools_list_changed="tools" in notifications,
-                    resources_list_changed="resources" in notifications,
-                    prompts_list_changed="prompts" in notifications,
-                    events_list_changed="events" in notifications,
-                    resource_subscriptions=tuple(arguments.get("resources", [])),
-                    task_handles=tuple(arguments.get("tasks", [])))
-                route = await client.subscribe(options, event, context=self.context, dispatch_guard=subscription_guard)
-            identity = uuid.uuid4().hex
-            self.streams[identity] = (route, queue)
-            output = {"stream": identity, "status": "observing", "honored": route.honored}
+            async with self._stream_slot():
+                output = await self._open_stream(action, arguments, client, witness)
         if not isinstance(output, dict):
             output = {"result": output}
         failed = output.get("kind") == "complete" and (output.get("result") or {}).get("isError") is True
         return ToolResult(success=not failed, output=output)
+
+    async def _open_stream(self, action, arguments, client, witness):
+        queue = deque(maxlen=128)
+
+        async def event(value):
+            if len(queue) >= queue.maxlen:
+                raise ValueError("CLI event buffer overflow; observation is incomplete")
+            if is_dataclass(value):
+                queue.append(asdict(value))
+            else:
+                queue.append(value)
+
+        if action == "events_watch":
+            route = await client.events_stream(arguments["name"], arguments.get("arguments", {}),
+                event, context=self.context, dispatch_guard=witness)
+        else:
+            from amplifier_module_tool_mcp.subscriptions import SubscriptionOptions
+            resource_checks = []
+            if self.host.policy is not None:
+                for uri in arguments.get("resources", []):
+                    resource_checks.append(await self.host.policy.guard_resource(arguments["server"], uri))
+
+            def subscription_guard():
+                witness()
+                for check in resource_checks:
+                    if check is not None:
+                        check()
+
+            notifications = arguments.get("notifications", [])
+            options = SubscriptionOptions(tools_list_changed="tools" in notifications,
+                resources_list_changed="resources" in notifications,
+                prompts_list_changed="prompts" in notifications,
+                events_list_changed="events" in notifications,
+                resource_subscriptions=tuple(arguments.get("resources", [])),
+                task_handles=tuple(arguments.get("tasks", [])))
+            route = await client.subscribe(options, event, context=self.context, dispatch_guard=subscription_guard)
+        identity = uuid.uuid4().hex
+        self.streams[identity] = (route, queue)
+        return {"stream": identity, "status": "observing", "honored": route.honored}
 
     async def _task_input(self, task, server, client, witness):
         import time
@@ -224,6 +258,12 @@ class MCPOperations:
         return await client.task_update(task.handle_id, responses, context=self.context, dispatch_guard=witness)
 
     async def cleanup(self):
+        self._closing = True
+        opening = [task for task in self._opening if task is not asyncio.current_task()]
+        for task in opening:
+            task.cancel()
+        if opening:
+            await asyncio.gather(*opening, return_exceptions=True)
         for route, _ in self.streams.values():
             await route.close()
         self.streams.clear()

@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import nullcontext
 
 from amplifier_core import ApprovalRequest
 from amplifier_core import ApprovalResponse
 from rich.console import Console
 from rich.panel import Panel
-from rich.prompt import Confirm
 
 from .stdin_arbiter import StdinArbiter
 
@@ -49,13 +49,8 @@ class CLIApprovalProvider:
         """
         # Claim stdin before rendering the panel so the steering reader
         # cannot consume keystrokes meant for the approval prompt.
-        if self._arbiter is not None:
-            self._arbiter.begin_approval()
-        try:
+        async with self._arbiter.claim() if self._arbiter is not None else nullcontext():
             return await self._do_request_approval(request)
-        finally:
-            if self._arbiter is not None:
-                self._arbiter.end_approval()
 
     async def _do_request_approval(self, request: ApprovalRequest) -> ApprovalResponse:
         """Inner implementation of request_approval (wrapped by arbiter claim)."""
@@ -141,9 +136,18 @@ class CLIApprovalProvider:
         Returns:
             True if approved, False if denied
         """
-        # Run synchronous console input in thread pool to make it async
-        loop = asyncio.get_event_loop()
-        result = await loop.run_in_executor(
-            None, lambda: Confirm.ask("\nApprove this action?", default=False)
+        from prompt_toolkit import PromptSession
+        from prompt_toolkit.output.defaults import create_output
+        from prompt_toolkit.validation import Validator
+
+        answer = await PromptSession(
+            output=create_output(stdout=self.console.file),
+        ).prompt_async(
+            "Approve this action? [y/N]: ",
+            validator=Validator.from_callable(
+                lambda value: value.lower() in {"", "y", "yes", "n", "no"},
+                error_message="Enter yes or no.",
+            ),
+            handle_sigint=False, set_exception_handler=False,
         )
-        return result
+        return answer.lower() in {"y", "yes"}

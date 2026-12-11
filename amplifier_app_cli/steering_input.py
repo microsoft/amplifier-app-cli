@@ -459,6 +459,9 @@ class SteeringInputManager:
                         )
                     )
 
+                if self._arbiter is not None:
+                    self._arbiter.track_steering(prompt_task)
+
                 # Poll until the task finishes or an abort condition arises.
                 aborted_for_approval = False
                 while not prompt_task.done():
@@ -477,7 +480,8 @@ class SteeringInputManager:
 
                     if self._arbiter is not None and self._arbiter.approval_active:
                         # Abort prompt so approval gets exclusive stdin access.
-                        prompt_task.cancel()
+                        if not prompt_task.cancelling():
+                            prompt_task.cancel()
                         try:
                             await prompt_task
                         except asyncio.CancelledError:
