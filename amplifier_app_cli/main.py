@@ -1142,9 +1142,10 @@ class CommandProcessor:
         return "\n".join(lines)
 
     async def _save_transcript(self, filename: str) -> str:
-        """Save current transcript with sanitization for non-JSON-serializable objects.
+        """Export messages and configuration with known credential keys redacted.
 
         Saves to the session directory: ~/.amplifier/projects/<project-slug>/sessions/<session-id>/
+        This export is separate from the native session files used for resume.
         """
         # Default filename if not provided
         if not filename:
@@ -1157,6 +1158,8 @@ class CommandProcessor:
             messages = await context.get_messages()
 
             # Sanitize messages to handle ThinkingBlock and other non-serializable objects
+            from amplifier_core.utils.truncate import redact_secrets
+
             from .session_store import SessionStore
 
             store = SessionStore()
@@ -1173,7 +1176,7 @@ class CommandProcessor:
                     {
                         "timestamp": datetime.now().isoformat(),
                         "messages": sanitized_messages,
-                        "config": self.session.config,
+                        "config": redact_secrets(self.session.config),
                     },
                     f,
                     indent=2,
