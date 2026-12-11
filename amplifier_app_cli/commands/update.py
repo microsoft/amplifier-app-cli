@@ -2093,7 +2093,7 @@ def _refresh_skills_cache(console: Console) -> None:
 
             # Check remote for latest commit SHA
             result = subprocess.run(
-                ["git", "ls-remote", git_url, ref],
+                ["git", "ls-remote", "--", git_url, ref],
                 capture_output=True,
                 text=True,
                 timeout=30,
@@ -2116,6 +2116,7 @@ def _refresh_skills_cache(console: Console) -> None:
                     "1",
                     "--branch",
                     ref,
+                    "--",
                     git_url,
                     str(cached_repo),
                 ],
