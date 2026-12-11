@@ -476,7 +476,6 @@ async def create_initialized_session(
 
     # Step 10: Register approval provider (app-layer policy)
     from .approval_provider import CLIApprovalProvider
-    from .stdin_arbiter import StdinArbiter
 
     arbiter = session.coordinator.get_capability("cli.stdin_arbiter") or approval_system.arbiter
     session.coordinator.register_capability("cli.stdin_arbiter", arbiter)
