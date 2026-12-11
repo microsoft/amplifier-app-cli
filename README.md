@@ -78,6 +78,41 @@ saved selections and user-added bundles are unchanged.
 
 ## Commands
 
+### Native MCP sessions
+
+When a selected bundle includes `tool-mcp`, the CLI supplies terminal form/URL
+handlers before module initialization. URL requests show the requesting server
+and full URL; the CLI never opens or fetches it automatically. Forms are for
+non-sensitive values only. Password/token fields are refused, and noninteractive
+sessions decline requests rather than inventing consent.
+
+The session's `mcp_operations` tool uses the same configured connections for
+explicit Tasks, progress, Events and subscriptions. `task_get`, `task_input` and
+`task_cancel` operate on session-owned handles; cancellation acknowledgement is
+not a completed cancellation. `stream_read` drains a bounded observation buffer
+and `stream_close` stops observation without cancelling remote work. Task handles
+are persisted privately; streams are session-local and are not silently replayed.
+For example, a fresh direct-tool session can inspect its configured servers:
+
+```bash
+amplifier tool invoke mcp_operations action=servers
+```
+
+Official MCP Skills additionally require the compatible shared `tool-skills`
+policy module. Loading a skill or ordinary Full access does not grant execution:
+the CLI asks for explicit content-bound consent at first execution and reuses it
+while the source/account/manifest binding remains valid. Same-origin companions
+remain ordinary reads; cross-origin resources require per-call consent. Policy
+state lives beside native session data, not in model messages or telemetry.
+In-process children inherit active origins and shared revocation. Cold children
+and transcript forks retain origins but require fresh execution consent.
+
+These adapters do not add a general sandbox for arbitrary Python extensions.
+Unknown executors and active-skill subprocess delegation are refused until an
+appropriate host adapter exists. A missing/incompatible policy module prevents
+activation rather than silently weakening enforcement. No default bundle, source
+selection, or installed module version is changed by this integration.
+
 ### Passive CLI diagnosis
 
 ```bash

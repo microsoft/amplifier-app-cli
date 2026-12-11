@@ -146,11 +146,64 @@ class SessionStore:
         session_dir.mkdir(parents=True, exist_ok=False)
         return session_dir
 
+    def _mcp_state_path(self, session_id: str) -> Path:
+        if not session_id or session_id in (".", "..") or "/" in session_id or "\\" in session_id:
+            raise ValueError("Invalid session identity for MCP state")
+        directory = self.base_dir / session_id
+        path = directory / "mcp-state.json"
+        if directory.is_symlink() or path.is_symlink():
+            raise ValueError("MCP state cannot use symbolic links")
+        return path
+
+    def load_mcp_state(self, session_id: str) -> dict:
+        """Read host-only state, never transcript/model metadata or a backup grant."""
+        import json
+
+        path = self._mcp_state_path(session_id)
+        if not path.exists():
+            return {}
+        value = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(value, dict) or value.get("version") != 1:
+            raise ValueError("Invalid private MCP session state")
+        return value
+
+    def save_mcp_state(self, session_id: str, changes: dict) -> None:
+        """Atomic private state update; a failed grant write must propagate."""
+        import json
+        import os
+        import tempfile
+        from filelock import FileLock
+
+        path = self._mcp_state_path(session_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with FileLock(str(path) + ".lock"):
+            value = self.load_mcp_state(session_id)
+            value.update(changes)
+            value["version"] = 1
+            encoded = json.dumps(value, ensure_ascii=False, allow_nan=False)
+            descriptor, temporary = tempfile.mkstemp(prefix=".mcp-state-", dir=path.parent)
+            try:
+                with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                    stream.write(encoded)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary, path)
+            finally:
+                if os.path.exists(temporary):
+                    os.unlink(temporary)
+
     def save_new(self, session_id: str, transcript: list, metadata: dict) -> None:
         """Save a new session without allowing an existing directory to change."""
 
         session_dir = self.reserve_session(session_id)
         try:
+            if "forked_from_turn" in metadata and metadata.get("parent_id"):
+                state = self.load_mcp_state(metadata["parent_id"])
+                if state.get("policy"):
+                    # Preserve context origins, not a stale independent family's grants.
+                    self.save_mcp_state(session_id, {
+                        "policy": state["policy"], "inherited_context": True,
+                    })
             SessionHistoryStore(session_dir).save(
                 transcript, redact_secrets(metadata), sanitizer=sanitize_message, merge_metadata=True
             )

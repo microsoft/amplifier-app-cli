@@ -476,7 +476,7 @@ async def create_initialized_session(
     from .approval_provider import CLIApprovalProvider
     from .stdin_arbiter import StdinArbiter
 
-    arbiter = StdinArbiter()
+    arbiter = session.coordinator.get_capability("cli.stdin_arbiter") or StdinArbiter()
     session.coordinator.register_capability("cli.stdin_arbiter", arbiter)
 
     register_provider = session.coordinator.get_capability("approval.register_provider")
@@ -658,6 +658,7 @@ async def _create_bundle_session(
     from .lib.bundle_loader import AppModuleResolver
     from .paths import create_foundation_resolver
     from .runtime.config import inject_user_providers
+    from .mcp_host import before_initialize as initialize_mcp
 
     prepared_bundle = config.prepared_bundle
     assert prepared_bundle is not None  # Guaranteed by is_bundle_mode check
@@ -702,6 +703,7 @@ async def _create_bundle_session(
                 display_system=display_system,
                 session_cwd=Path.cwd(),  # CLI uses CWD for local @-mentions
                 is_resumed=config.is_resume,  # Pass resume flag to kernel
+                before_initialize=initialize_mcp,
             )
 
             # Self-healing check: if configured modules failed to load,
@@ -720,6 +722,7 @@ async def _create_bundle_session(
                     display_system=display_system,
                     session_cwd=Path.cwd(),  # CLI uses CWD for local @-mentions
                     is_resumed=config.is_resume,  # Pass resume flag to kernel
+                    before_initialize=initialize_mcp,
                 )
                 # Warn if retry still has issues
                 if _should_attempt_self_healing(session, prepared_bundle):
@@ -845,6 +848,7 @@ def register_session_spawning(
         return await resume_sub_session(
             sub_session_id=sub_session_id,
             instruction=instruction,
+            parent_session=session,
             provider_preferences=provider_preferences,
             model_role=model_role,
         )
