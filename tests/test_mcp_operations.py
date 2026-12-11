@@ -13,6 +13,11 @@ import pytest
 from amplifier_app_cli.mcp_operations import MCPOperations
 
 
+@pytest.fixture(autouse=True)
+def selected_mcp_validation_dependency():
+    pytest.importorskip("amplifier_module_tool_mcp", reason="Requires the selected MCP module; exercised in installed candidate-graph qualification")
+
+
 class Route:
     def __init__(self):
         self.closed = False

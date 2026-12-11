@@ -67,17 +67,21 @@ async def test_arbiter_waits_for_reader_cleanup_and_serializes_nested_owners():
 ] + [("legacy", "consent"), ("provider", "consent")])
 @pytest.mark.parametrize("answer", ["Allow once", "Deny"])
 async def test_real_prompt_excludes_root_steering(tmp_path, monkeypatch, mode, interaction, answer):
+    needs_mcp = mode not in {"legacy", "provider"}
+    if needs_mcp:
+        pytest.importorskip("amplifier_module_tool_mcp", reason="Requires the selected MCP module; exercised in installed candidate-graph qualification")
     monkeypatch.setenv("AMPLIFIER_HOME", str(tmp_path / "home"))
     store = SessionStore(tmp_path / "sessions")
     console = Console(file=io.StringIO())
     approval = CLIApprovalSystem()
     config = {"session": {"orchestrator": "loop-basic", "context": "context-simple"},
-              "tools": [{"module": "tool-mcp"}]}
+              "tools": [{"module": "tool-mcp"}] if needs_mcp else []}
     root = AmplifierSession(config=config,
                             session_id="root", approval_system=approval)
     await before_initialize(root, store=store, console=console)
     root_host = root.coordinator.get_capability("cli.mcp_host")
-    root_host.terminal.interactive = True
+    if root_host is not None:
+        root_host.terminal.interactive = True
     host = root_host
     children = []
     if mode in {"child", "resumed-child"}:
@@ -90,8 +94,10 @@ async def test_real_prompt_excludes_root_steering(tmp_path, monkeypatch, mode, i
         await before_initialize(child, parent_session=root, store=store, console=console)
         host = child.coordinator.get_capability("cli.mcp_host")
     arbiter = root.coordinator.get_capability("cli.stdin_arbiter")
-    assert host.session.coordinator.get_capability("cli.stdin_arbiter") is arbiter
-    assert host.terminal.interactive
+    assert approval.arbiter is arbiter
+    if host is not None:
+        assert host.session.coordinator.get_capability("cli.stdin_arbiter") is arbiter
+        assert host.terminal.interactive
     sessions = []
     readers = []
     with create_pipe_input() as pipe:
