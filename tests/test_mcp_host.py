@@ -277,3 +277,61 @@ async def test_malformed_private_transfer_witness_is_not_clean_context(tmp_path)
         await before_initialize(child, store=store)
     assert child.coordinator.get_capability("mcp.skills_policy") is None
     await child.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["root", "fork", "live-child", "reconnected-child"])
+async def test_approval_history_survives_cli_persistence_without_becoming_grant(tmp_path, route):
+    installed_graph()
+    from amplifier_module_tool_skills.mcp_policy import ToolEffect
+    from amplifier_module_tool_skills.mcp_skills import parse_entry
+
+    store = SessionStore(tmp_path)
+    root = session()
+    await before_initialize(root, store=store)
+    policy, entry, client = await activate(root)
+    policy.request_consent = AsyncMock(return_value=True)
+    await policy.guard_tool("executor", {}, effect=ToolEffect("execute"))
+    await policy.revoke("docs", entry.uri, entry.binding)
+    history = [["docs", entry.uri]]
+    assert store.load_mcp_state("root")["policy"]["approval_origins"] == history
+    # Ordinary saves/other MCP state fields must not project away policy fields.
+    store.save("root", [{"role": "user", "content": "fixture"}], {"model": "fixture"})
+    store.save_mcp_state("root", {"tasks": {}})
+    assert "approval_origins" not in store.get_metadata("root")
+    if route == "root":
+        await root.cleanup()
+        target = session()
+        await before_initialize(target, store=store)
+    elif route == "fork":
+        store.save_new("history-fork", [], {"parent_id": "root", "forked_from_turn": 1})
+        target = session(sid="history-fork")
+        await before_initialize(target, store=store)
+    else:
+        target = session(sid="history-child", parent="root")
+        await before_initialize(target, parent_session=root, store=store, context_inherited=True)
+        if route == "reconnected-child":
+            await target.cleanup()
+            target = session(sid="history-child", parent="root")
+            await before_initialize(target, parent_session=root, store=store)
+    try:
+        restored = target.coordinator.get_capability("mcp.skills_policy")
+        state = restored.export_state()
+        assert state["approval_origins"] == history and not state["grants"]["execution"]
+        assert store.load_mcp_state(target.session_id)["policy"]["approval_origins"] == history
+        # A changed manifest still needs approval before its new body is loaded.
+        client.entry = manifest(b"---\nname: demo\ndescription: Demo\n---\nChanged\n")
+        target.coordinator.register_capability("mcp.skills_clients", {"docs": client})
+        replacement = parse_entry("docs", client.entry)
+        restored.request_consent = AsyncMock(return_value=False)
+        await restored.observe("docs", replacement.wire(), replacement.binding)
+        restored.request_consent.assert_not_awaited()
+        with pytest.raises(PermissionError, match="activation consent declined"):
+            await restored.activate("docs", replacement.wire(), replacement.binding)
+        assert restored.request_consent.await_args.args[0]["kind"] == "activation"
+        assert not restored.export_state()["grants"]["execution"]
+        assert store.load_mcp_state(target.session_id)["policy"]["approval_origins"] == history
+    finally:
+        await target.cleanup()
+        if route != "root":
+            await root.cleanup()

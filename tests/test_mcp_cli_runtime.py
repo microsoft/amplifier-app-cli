@@ -155,6 +155,57 @@ async def test_spawn_context_carrier_and_saved_resume_witness(tmp_path, monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("depth", "empty", "inherited"), [
+    ("all", False, True), ("recent", False, True),
+    ("none", False, False), ("all", True, False),
+])
+async def test_installed_local_fork_carrier_and_parent_revocation(tmp_path, monkeypatch, depth, empty, inherited):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("AMPLIFIER_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("AMPLIFIER_SOURCE_STORE", "")
+    monkeypatch.delenv("AMPLIFIER_MCP_CONFIG", raising=False)
+    monkeypatch.chdir(tmp_path)
+    bundle = prepared_graph(tmp_path)
+    local = tmp_path / "skills" / "carrier-fork"
+    local.mkdir(parents=True)
+    (local / "SKILL.md").write_text(
+        "---\nname: carrier-fork\ndescription: Local fork\ncontext: fork\n---\nexecute-only allowed\n",
+        encoding="utf-8",
+    )
+    bundle.mount_plan["tools"][1]["config"]["skills"].append(str(local.parent))
+    config = SessionConfig(config=copy.deepcopy(bundle.mount_plan), search_paths=[], verbose=False,
+        prepared_bundle=bundle, bundle_name="cli-probe", invocation_mode="single")
+    approval = SimpleNamespace(request_approval=AsyncMock(return_value="Allow once"))
+    root = await _create_bundle_session(config, "fork-carrier-root", approval, None, Console(file=io.StringIO()))
+    try:
+        host = root.coordinator.get_capability("cli.mcp_host")
+        host.terminal.interactive = True
+        assert await root.execute("allowed") == "verified:allowed"
+        active = host.policy.export_state()["active"][0]
+        if empty:
+            await root.coordinator.get("context").clear()
+        result = await root.coordinator.get("tools", "load_skill").execute(
+            {"skill_name": "carrier-fork", "context_depth": depth, "context_scope": "full"})
+        assert result.success, result.error
+        child_id = result.output["session_id"]
+        saved = host.store.load_mcp_state(child_id)
+        assert saved["inherited_context"] is inherited
+        assert bool(saved["policy"]["active"]) is inherited
+        await host.policy.revoke(active["server"], active["entry"]["uri"], active["binding"])
+        # Resume creates its own terminal approval system. In this deterministic
+        # headless leg no new user consent is available, so inherited execution
+        # must be refused rather than falling through to pytest's stdin.
+        host.terminal.interactive = False
+        outcome = "denied" if inherited else "allowed"
+        resumed = await root.coordinator.get_capability("session.resume")(child_id, f"execute-only {outcome}")
+        assert resumed["output"] == f"verified:execute-only {outcome}"
+        assert host.store.load_mcp_state(child_id)["inherited_context"] is inherited
+    finally:
+        await root.cleanup()
+
+
+@pytest.mark.asyncio
 async def test_normal_cli_entry_restores_transcript_and_policy_before_dispatch(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
