@@ -23,6 +23,12 @@ async def until(predicate):
         while not predicate():
             await asyncio.sleep(.005)
 
+@pytest.fixture(autouse=True)
+def synthetic_terminal_output(monkeypatch):
+    # These tests route actual input through a pipe, not an OS console. Avoid
+    # constructing a Win32 console before RealPrompt installs its DummyOutput.
+    monkeypatch.setattr("prompt_toolkit.output.defaults.create_output", lambda **kwargs: DummyOutput())
+
 
 @pytest.mark.asyncio
 async def test_arbiter_waits_for_reader_cleanup_and_serializes_nested_owners():
