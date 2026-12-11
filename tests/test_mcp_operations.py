@@ -76,6 +76,43 @@ def make_operations():
     return MCPOperations(host), client
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("save_fails", [False, True])
+async def test_stale_task_recovery_cannot_mask_completed_mutation(save_fails):
+    from unittest.mock import Mock, AsyncMock
+    from amplifier_module_tool_mcp.interaction import StaleContinuation
+
+    operations, client = make_operations()
+    state = {"tasks": {"peer": [{"id": "expired"}, {"id": "valid"}]}}
+    operations.host.store.load_mcp_state = lambda _: state
+    saved = Mock(side_effect=OSError("synthetic private path") if save_fails else None)
+    operations.host.store.save_mcp_state = saved
+    def restore(record, **_):
+        if record["id"] == "expired":
+            raise StaleContinuation("private old record")
+    client.restore_task = Mock(side_effect=restore)
+    client.known_tasks = Mock(return_value=[
+        SimpleNamespace(handle_id="expired"), SimpleNamespace(handle_id="valid"),
+    ])
+    def export(handle, **_):
+        if handle == "expired":
+            raise StaleContinuation("private expired record")
+        return {"id": "valid"}
+    client.export_task = Mock(side_effect=export)
+    client.invoke_tool = AsyncMock(return_value=SimpleNamespace(kind="complete", result={"content": [], "done": True}))
+    result = await operations.execute({"action": "invoke", "server": "peer", "name": "mutate"})
+    assert result.success and result.output["result"]["done"]
+    assert "taskRecoveryWarning" in result.output
+    assert "private" not in str(result.output)
+    client.invoke_tool.assert_awaited_once()
+    assert client.restore_task.call_count == 2
+    assert saved.call_args.args[1] == {"tasks": {"peer": [{"id": "valid"}]}}
+    # A later explicit read does not try to restore the refused rows again.
+    client.known_tasks.return_value = []
+    assert (await operations.execute({"action": "tasks", "server": "peer"})).success
+    assert client.restore_task.call_count == 2
+
+
 async def open_stream(operations):
     return await operations.execute({"action": "events_watch", "server": "peer", "name": "changed"})
 

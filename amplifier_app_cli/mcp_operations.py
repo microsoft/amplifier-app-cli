@@ -42,6 +42,7 @@ class MCPOperations:
         self._opening = set()
         self._closing = False
         self.restored = set()
+        self.task_warnings = {}
         self.host.session.coordinator.register_cleanup(self.cleanup)
 
     @staticmethod
@@ -79,16 +80,38 @@ class MCPOperations:
             raise ValueError("Select an existing configured MCP server")
         if server not in self.restored:
             saved = self.host.store.load_mcp_state(self.context).get("tasks", {}).get(server, [])
+            refused = 0
             for record in saved:
-                client.restore_task(record, context=self.context, handlers=self.host.terminal.handlers(server))
+                try:
+                    client.restore_task(record, context=self.context, handlers=self.host.terminal.handlers(server))
+                except (ValueError, KeyError, TypeError, PermissionError):
+                    # A stale/expired row is not authority for a new request,
+                    # nor a reason to disable unrelated work on this server.
+                    refused += 1
+            if refused:
+                self.task_warnings[server] = (
+                    f"{refused} saved task record(s) unavailable; none were restarted."
+                )
             self.restored.add(server)
         return client
 
     def _save_tasks(self, server, client):
-        saved = self.host.store.load_mcp_state(self.context).get("tasks", {})
-        saved[server] = [client.export_task(t.handle_id, context=self.context)
-                         for t in client.known_tasks(context=self.context)]
-        self.host.store.save_mcp_state(self.context, {"tasks": saved})
+        try:
+            saved = self.host.store.load_mcp_state(self.context).get("tasks", {})
+            records = []
+            for task in client.known_tasks(context=self.context):
+                try:
+                    records.append(client.export_task(task.handle_id, context=self.context))
+                except (ValueError, KeyError, TypeError, PermissionError):
+                    self.task_warnings[server] = "Some task records expired or changed; none were restarted."
+            saved[server] = records
+            self.host.store.save_mcp_state(self.context, {"tasks": saved})
+        except Exception:
+            # Persistence is secondary to the already-received operation result.
+            # Preserve that result, never turn success into an invitation to replay.
+            self.task_warnings[server] = (
+                "Task recovery state could not be saved. Keep this result; do not repeat the operation."
+            )
 
     async def _guard(self, action, arguments):
         if self.host.policy is not None and action in {"invoke", "task_input", "task_cancel", "events_poll", "events_watch"}:
@@ -195,6 +218,8 @@ class MCPOperations:
                 output = await self._open_stream(action, arguments, client, witness)
         if not isinstance(output, dict):
             output = {"result": output}
+        if server in self.task_warnings:
+            output = {**output, "taskRecoveryWarning": self.task_warnings[server]}
         failed = output.get("kind") == "complete" and (output.get("result") or {}).get("isError") is True
         return ToolResult(success=not failed, output=output)
 

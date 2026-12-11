@@ -52,7 +52,11 @@ class TerminalMCP:
         if not self.interactive:
             return False
         lines = ["MCP skill consent (not implied by loading a skill or Full access)"]
-        if request.get("kind") == "execution":
+        if request.get("source_unverifiable"):
+            lines.append("The source/account can no longer be verified. Its old text remains in context. "
+                         "Allow only this operation under that retained text; this does not restore "
+                         "source access or save a reusable grant.")
+        elif request.get("kind") == "execution":
             lines.append("This decision authorizes execution while this exact skill remains active; "
                          "it is reused for unchanged source/account/content, not for other skills.")
         for key in ("kind", "server", "uri", "binding", "tool_name", "target_server", "resource_uri"):

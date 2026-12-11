@@ -72,18 +72,33 @@ async def test_installed_delegate_producer_to_cli_policy(tmp_path, monkeypatch, 
     try:
         host = root.coordinator.get_capability("cli.mcp_host")
         host.terminal.interactive = True
+        # Actual mounted delegate must refuse before spawn even when no parent
+        # history would be inherited. No initial execution grant is present.
+        child_ids = []
+        async def spawned(event, data):
+            child_ids.append(data["sub_session_id"])
+            return HookResult(action="continue")
+        root.coordinator.hooks.register("delegate:agent_spawned", spawned, name="test-child-identity")
+        loaded = await root.coordinator.get("tools", "load_skill").execute({
+            "server": "fixture", "uri": "skill://demo/SKILL.md"})
+        assert loaded.success
+        answer.return_value = "Deny"
+        before_files = set(tmp_path.rglob("mcp-state.json"))
+        tool = root.coordinator.get("tools", "delegate")
+        for interactive in (True, False):
+            host.terminal.interactive = interactive
+            denied = await tool.execute({"agent": "self", "instruction": "execute-only denied before-spawn",
+                                         "context_depth": depth})
+            assert not denied.success and not child_ids
+            assert set(tmp_path.rglob("mcp-state.json")) == before_files
+            assert not audit.exists()
+        host.terminal.interactive = True
+        answer.return_value = "Allow once"
         assert await root.execute("allowed delegate-parent-old") == "verified:allowed delegate-parent-old"
         assert await root.execute("execute-only allowed delegate-parent-new") == "verified:execute-only allowed delegate-parent-new"
         active = host.policy.export_state()["active"][0]
         tool = root.coordinator.get("tools", "delegate")
         assert type(tool) is delegate_module.DelegateTool
-        child_ids = []
-
-        async def spawned(event, data):
-            child_ids.append(data["sub_session_id"])
-            return HookResult(action="continue")
-
-        root.coordinator.hooks.register("delegate:agent_spawned", spawned, name="test-child-identity")
         # Pause only the deterministic fixture provider after real child
         # initialization. Spawn, resume, context formatting and policy are real.
         provider_type = type(root.coordinator.get("providers", "cli-probe"))
