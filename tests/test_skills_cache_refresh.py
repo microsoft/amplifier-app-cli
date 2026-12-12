@@ -2,6 +2,7 @@
 
 import json
 import os
+import stat
 import subprocess
 from unittest.mock import patch
 
@@ -146,6 +147,11 @@ def test_refresh_skills_cache_with_real_local_git(tmp_path, monkeypatch):
     cached_repo = home / "cache" / "skills" / "local-cache"
     cached_repo.parent.mkdir(parents=True)
     git("clone", "--branch", branch, "--", str(origin), str(cached_repo))
+    # Git objects are read-only on Windows. Keep this argv regression independent
+    # of the existing shutil.rmtree limitation when deleting read-only files.
+    for object_path in (cached_repo / ".git" / "objects").rglob("*"):
+        if object_path.is_file():
+            object_path.chmod(object_path.stat().st_mode | stat.S_IWUSR)
     meta_path = cached_repo / ".amplifier_cache_meta.json"
     meta_path.write_text(
         json.dumps({"git_url": str(origin), "ref": branch, "commit": old_sha}),
