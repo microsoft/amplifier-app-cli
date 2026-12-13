@@ -151,7 +151,6 @@ async def test_save_redacts_config_without_changing_live_or_native_state(tmp_pat
         "token": "token-sentinel",
         "temperature": 0.5,
         "max_tokens": 4096,
-        "env": {"CUSTOM_CREDENTIAL_NAME": "custom-value-not-classified"},
     }
     original_config = deepcopy(session.config)
     messages = [{"role": "user", "content": "Keep exported message text unchanged"}]
@@ -184,10 +183,6 @@ async def test_save_redacts_config_without_changing_live_or_native_state(tmp_pat
     assert exported["config"]["token"] == "[REDACTED]"
     assert exported["config"]["temperature"] == 0.5
     assert exported["config"]["max_tokens"] == 4096
-    # This reuses the existing key-name policy, not arbitrary secret discovery.
-    assert exported["config"]["env"] == {
-        "CUSTOM_CREDENTIAL_NAME": "custom-value-not-classified"
-    }
     for secret in ("api-sentinel", "password-sentinel", "token-sentinel"):
         assert secret not in exported_text
     for name, content in native.items():

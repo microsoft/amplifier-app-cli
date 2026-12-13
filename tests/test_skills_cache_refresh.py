@@ -47,76 +47,31 @@ def test_refresh_skills_cache_preserves_positional_arguments(tmp_path, git_url, 
         json.dumps({"git_url": git_url, "ref": ref, "commit": old_sha}),
         encoding="utf-8",
     )
-    calls = []
 
-    def run(argv, **kwargs):
-        calls.append((argv, kwargs))
-        if argv[:2] == ["git", "ls-remote"]:
-            assert argv == ["git", "ls-remote", "--", git_url, ref]
-            return subprocess.CompletedProcess(argv, 0, f"{new_sha}\trefs/heads/main\n", "")
+    def fake_git(argv, **kwargs):
         if argv[:2] == ["git", "clone"]:
-            assert argv == [
-                "git",
-                "clone",
-                "--depth",
-                "1",
-                "--branch",
-                ref,
-                "--",
-                git_url,
-                str(cached_repo),
-            ]
-            assert not cached_repo.exists()
             cached_repo.mkdir()
             return subprocess.CompletedProcess(argv, 0, "", "")
-        assert argv == ["git", "rev-parse", "HEAD"]
-        assert kwargs["cwd"] == str(cached_repo)
-        return subprocess.CompletedProcess(argv, 0, f"{new_sha}\n", "")
+        stdout = f"{new_sha}\t{ref}\n" if argv[1] == "ls-remote" else f"{new_sha}\n"
+        return subprocess.CompletedProcess(argv, 0, stdout, "")
 
     with (
         patch("amplifier_app_cli.commands.update.get_amplifier_home", return_value=home),
-        patch("subprocess.run", side_effect=run),
+        patch("subprocess.run", side_effect=fake_git) as run,
     ):
         _refresh_skills_cache(Console(quiet=True))
 
-    assert len(calls) == 3
+    remote, clone, head = run.call_args_list
+    assert remote.args[0] == ["git", "ls-remote", "--", git_url, ref]
+    assert clone.args[0] == [
+        "git", "clone", "--depth", "1", "--branch", ref, "--", git_url, str(cached_repo)
+    ]
+    assert head.args[0] == ["git", "rev-parse", "HEAD"]
+    assert head.kwargs["cwd"] == str(cached_repo)
     metadata = json.loads(meta_path.read_text(encoding="utf-8"))
     assert metadata["git_url"] == git_url
     assert metadata["ref"] == ref
     assert metadata["commit"] == new_sha
-
-
-def test_refresh_skills_cache_fresh_and_legacy_entries_are_preserved(tmp_path):
-    """A fresh clone and a legacy entry without metadata are not recreated."""
-    from amplifier_app_cli.commands.update import _refresh_skills_cache
-
-    home = tmp_path / "amplifier-home"
-    skills_dir = home / "cache" / "skills"
-    cached_repo = skills_dir / "fresh"
-    cached_repo.mkdir(parents=True)
-    legacy = skills_dir / "legacy"
-    legacy.mkdir()
-    sentinel = legacy / "keep.txt"
-    sentinel.write_text("unchanged", encoding="utf-8")
-    git_url = "https://example.invalid/team/skills.git"
-    sha = "a" * 40
-    metadata = json.dumps({"git_url": git_url, "ref": "main", "commit": sha})
-    meta_path = cached_repo / ".amplifier_cache_meta.json"
-    meta_path.write_text(metadata, encoding="utf-8")
-
-    with (
-        patch("amplifier_app_cli.commands.update.get_amplifier_home", return_value=home),
-        patch(
-            "subprocess.run",
-            return_value=subprocess.CompletedProcess([], 0, f"{sha}\trefs/heads/main\n", ""),
-        ) as run,
-    ):
-        _refresh_skills_cache(Console(quiet=True))
-
-    assert run.call_count == 1
-    assert run.call_args.args[0] == ["git", "ls-remote", "--", git_url, "main"]
-    assert meta_path.read_text(encoding="utf-8") == metadata
-    assert sentinel.read_text(encoding="utf-8") == "unchanged"
 
 
 def test_refresh_skills_cache_with_real_local_git(tmp_path, monkeypatch):

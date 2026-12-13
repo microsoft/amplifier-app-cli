@@ -106,14 +106,11 @@ See [`amplifier-bundle-modes`](https://github.com/microsoft/amplifier-bundle-mod
 ✓ Saved to ~/.amplifier/projects/<project>/sessions/<session-id>/auth_refactor.json
 ```
 
-**Saves**: All messages, session config with known credential keys redacted, and
-timestamp. **Location**: Session directory `~/.amplifier/projects/<project>/sessions/<session-id>/`.
-This JSON export is separate from the native session files used for resume and
-does not replace them. Exported credentials are not reusable; use the configured
-credential sources when restoring configuration elsewhere. Redaction uses known
-key names; arbitrary environment-variable names, credential-bearing URLs, and
-message text may still contain sensitive information. Review an export before
-sharing it.
+**Saves**: Messages, a timestamp, and session configuration with known credential
+fields redacted. **Location**: Session directory `~/.amplifier/projects/<project>/sessions/<session-id>/`.
+This JSON export is separate from the files used to resume a session.
+Review it before sharing: messages, URLs, and unrecognized configuration fields
+may still contain sensitive information.
 
 **/clear — Reset Context**:
 Clears conversation history, session stays active. Use when switching topics or context grows too large.
