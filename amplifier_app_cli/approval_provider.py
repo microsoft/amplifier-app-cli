@@ -9,6 +9,7 @@ from contextlib import nullcontext
 from amplifier_core import ApprovalRequest
 from amplifier_core import ApprovalResponse
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 
 from .stdin_arbiter import StdinArbiter
@@ -69,7 +70,8 @@ class CLIApprovalProvider:
                 border_style=risk_color,
                 padding=(1, 2),
                 width=max_width,
-            )
+            ),
+            highlight=False,
         )
 
         # Handle timeout if specified
@@ -106,9 +108,9 @@ class CLIApprovalProvider:
     def _format_request(self, request: ApprovalRequest, risk_color: str) -> str:
         """Format approval request for display."""
         lines = [
-            f"[bold]Tool:[/bold] {request.tool_name}",
-            f"[bold]Action:[/bold] {request.action}",
-            f"[bold]Risk Level:[/bold] [{risk_color}]{request.risk_level.upper()}[/{risk_color}]",
+            f"[bold]Tool:[/bold] {escape(str(request.tool_name))}",
+            f"[bold]Action:[/bold] {escape(str(request.action))}",
+            f"[bold]Risk Level:[/bold] [{risk_color}]{escape(str(request.risk_level).upper())}[/{risk_color}]",
         ]
 
         # Add details if present
@@ -120,7 +122,7 @@ class CLIApprovalProvider:
                 value_str = str(value)
                 if len(value_str) > 100:
                     value_str = value_str[:97] + "..."
-                lines.append(f"  {key}: {value_str}")
+                lines.append(f"  {escape(str(key))}: {escape(value_str)}")
 
         # Add timeout info if present
         if request.timeout is not None:

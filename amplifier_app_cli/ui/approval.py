@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from typing import Literal
 
 from rich.console import Console
+from rich.markup import escape
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +61,8 @@ class CLIApprovalSystem:
         if cache_key in self.cache:
             cached_decision = self.cache[cache_key]
             self.console.print(
-                f"[dim]Using cached approval decision: {cached_decision}[/dim]"
+                f"[dim]Using cached approval decision: {escape(str(cached_decision))}[/dim]",
+                highlight=False,
             )
             return cached_decision
 
@@ -84,9 +86,12 @@ class CLIApprovalSystem:
 
         self.console.print()
         self.console.print("[yellow]⚠️  Hook Approval Required[/yellow]")
-        self.console.print(f"\n{prompt}")
-        self.console.print(f"\nOptions: {', '.join(options)}")
-        self.console.print(f"[dim]Timeout in {timeout}s, defaults to: {default}[/dim]")
+        self.console.print(f"\n{prompt}", markup=False, highlight=False)
+        self.console.print(f"\nOptions: {', '.join(options)}", markup=False, highlight=False)
+        self.console.print(
+            f"[dim]Timeout in {timeout}s, defaults to: {escape(str(default))}[/dim]",
+            highlight=False,
+        )
         self.console.print()
 
         validator = Validator.from_callable(
