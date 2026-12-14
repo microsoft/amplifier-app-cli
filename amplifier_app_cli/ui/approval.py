@@ -100,6 +100,13 @@ class CLIApprovalSystem:
         from prompt_toolkit.validation import Validator
         from prompt_toolkit.output.defaults import create_output
 
+        display_to_raw: dict[str, str] = {}
+        for opt in options:
+            label = sanitize_terminal_text(opt)
+            if label in display_to_raw and display_to_raw[label] != opt:
+                raise ValueError(f"Approval options collide after sanitization: {label!r}")
+            display_to_raw[label] = opt
+
         self.console.print()
         self.console.print("[yellow]⚠️  Hook Approval Required[/yellow]")
         self.console.print(
@@ -109,7 +116,7 @@ class CLIApprovalSystem:
             emoji=False,
         )
         self.console.print(
-            f"\nOptions: {', '.join(sanitize_terminal_text(opt) for opt in options)}",
+            f"\nOptions: {', '.join(display_to_raw)}",
             markup=False,
             highlight=False,
             emoji=False,
@@ -122,13 +129,14 @@ class CLIApprovalSystem:
         self.console.print()
 
         validator = Validator.from_callable(
-            lambda value: value in options,
+            lambda value: value in display_to_raw,
             error_message="Choose one of the displayed options.",
             move_cursor_to_end=True,
         )
-        return await PromptSession(
+        selected = await PromptSession(
             output=create_output(stdout=self.console.file),
         ).prompt_async(
             "Your choice: ", validator=validator, validate_while_typing=False,
             handle_sigint=False, set_exception_handler=False,
         )
+        return display_to_raw[selected]

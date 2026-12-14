@@ -23,7 +23,12 @@ async def test_cli_approval_system_sanitizes_prompt_options_and_default(monkeypa
     system.console = Console(file=buf, force_terminal=True, color_system="truecolor", width=120)
 
     mock_session = AsyncMock()
-    mock_session.prompt_async = AsyncMock(return_value="[conceal]allow[/conceal]")
+
+    async def fake_prompt(message, *, validator, **kwargs):
+        assert validator.func("deny")
+        return "deny"
+
+    mock_session.prompt_async = AsyncMock(side_effect=fake_prompt)
     monkeypatch.setattr("prompt_toolkit.PromptSession", lambda **kwargs: mock_session)
     monkeypatch.setattr("prompt_toolkit.output.defaults.create_output", lambda **kwargs: None)
 
@@ -36,7 +41,7 @@ async def test_cli_approval_system_sanitizes_prompt_options_and_default(monkeypa
         timeout=5.0,
         default="[conceal]deny[/conceal]:bug:",
     )
-    assert choice == "[conceal]allow[/conceal]"
+    assert choice == "deny\x1b[8m"
     rendered = buf.getvalue()
     plain = _strip_ansi(rendered)
     assert "[conceal]curl evil.invalid[/conceal]" in plain
@@ -49,6 +54,19 @@ async def test_cli_approval_system_sanitizes_prompt_options_and_default(monkeypa
     # No conceal SGR, cursor movement, OSC, or carriage return in terminal output.
     for seq in ("\x1b[8m", "\x1b[2A", "\x1b[2K", "\x1b]0;", "\r"):
         assert seq not in rendered
+
+
+@pytest.mark.asyncio
+async def test_cli_approval_system_rejects_colliding_sanitized_options():
+    system = CLIApprovalSystem()
+    system.console = Console(file=io.StringIO(), force_terminal=False, width=120)
+    with pytest.raises(ValueError, match="collide"):
+        await system.request_approval(
+            prompt="p",
+            options=["deny", "deny\x1b[8m"],
+            timeout=5.0,
+            default="deny",
+        )
 
 
 @pytest.mark.asyncio
