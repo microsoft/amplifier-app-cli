@@ -11,8 +11,10 @@ from amplifier_core import ApprovalResponse
 from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
+from rich.text import Text
 
 from .stdin_arbiter import StdinArbiter
+from .ui.approval import sanitize_terminal_text
 
 logger = logging.getLogger(__name__)
 
@@ -65,13 +67,14 @@ class CLIApprovalProvider:
         # Use \u26a0 (base warning sign) without VS16 (\ufe0f) - Rich miscounts VS16 width
         self.console.print(
             Panel(
-                panel_content,
+                Text.from_markup(panel_content, emoji=False),
                 title="\u26a0  Approval Required",
                 border_style=risk_color,
                 padding=(1, 2),
                 width=max_width,
             ),
             highlight=False,
+            emoji=False,
         )
 
         # Handle timeout if specified
@@ -108,9 +111,9 @@ class CLIApprovalProvider:
     def _format_request(self, request: ApprovalRequest, risk_color: str) -> str:
         """Format approval request for display."""
         lines = [
-            f"[bold]Tool:[/bold] {escape(str(request.tool_name))}",
-            f"[bold]Action:[/bold] {escape(str(request.action))}",
-            f"[bold]Risk Level:[/bold] [{risk_color}]{escape(str(request.risk_level).upper())}[/{risk_color}]",
+            f"[bold]Tool:[/bold] {escape(sanitize_terminal_text(request.tool_name))}",
+            f"[bold]Action:[/bold] {escape(sanitize_terminal_text(request.action))}",
+            f"[bold]Risk Level:[/bold] [{risk_color}]{escape(sanitize_terminal_text(request.risk_level).upper())}[/{risk_color}]",
         ]
 
         # Add details if present
@@ -119,10 +122,10 @@ class CLIApprovalProvider:
             lines.append("[bold]Details:[/bold]")
             for key, value in request.details.items():
                 # Truncate long values
-                value_str = str(value)
+                value_str = sanitize_terminal_text(value)
                 if len(value_str) > 100:
                     value_str = value_str[:97] + "..."
-                lines.append(f"  {escape(str(key))}: {escape(value_str)}")
+                lines.append(f"  {escape(sanitize_terminal_text(key))}: {escape(value_str)}")
 
         # Add timeout info if present
         if request.timeout is not None:
