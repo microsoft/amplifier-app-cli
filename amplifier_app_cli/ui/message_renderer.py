@@ -194,7 +194,9 @@ def _extract_content_blocks(
             if block.get("type") == "text":
                 text_blocks.append(block.get("text", ""))
             elif block.get("type") == "thinking" and show_thinking:
-                thinking_blocks.append(block.get("thinking", ""))
+                thinking = block.get("thinking", "")
+                if isinstance(thinking, str) and thinking.strip():
+                    thinking_blocks.append(thinking)
         return text_blocks, thinking_blocks
 
     # Fallback for unexpected formats
@@ -230,7 +232,8 @@ def _extract_content(message: dict, *, show_thinking: bool = False) -> str:
                 text_parts.append(block.get("text", ""))
             elif block.get("type") == "thinking" and show_thinking:
                 thinking = block.get("thinking", "")
-                text_parts.append(f"\n[dim]💭 Thinking: {thinking}[/dim]\n")
+                if isinstance(thinking, str) and thinking.strip():
+                    text_parts.append(f"\n[dim]💭 Thinking: {thinking}[/dim]\n")
         return "\n".join(text_parts)
 
     # Fallback for unexpected formats

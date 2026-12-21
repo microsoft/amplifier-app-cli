@@ -174,6 +174,119 @@ def test_render_message_tool_only_assistant_skips_label():
 
 
 # ---------------------------------------------------------------------------
+# Empty / omitted thinking blocks (Claude 5.6 adaptive thinking compatibility)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("empty_thinking", ["", "   ", "\n\t  \n", None])
+def test_render_message_skips_empty_thinking_block_with_text(empty_thinking):
+    """Empty or whitespace-only thinking blocks do not render a blank Thinking header."""
+    from amplifier_app_cli.ui.message_renderer import render_message
+
+    con, buf = _make_console()
+    render_message(
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": empty_thinking},
+                {"type": "text", "text": "Here is the answer."},
+            ],
+        },
+        con,
+        show_thinking=True,
+    )
+
+    output = buf.getvalue()
+    assert "Amplifier:" in output
+    assert "Here is the answer." in output
+    assert "Thinking:" not in output
+    assert "💭" not in output
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        [{"type": "thinking", "thinking": ""}],
+        [{"type": "thinking", "thinking": "  \n\t "}],
+        [
+            {"type": "thinking", "thinking": ""},
+            {"type": "tool_use", "id": "t1", "name": "bash", "input": {}},
+        ],
+    ],
+)
+def test_render_message_skips_empty_thinking_only_message(content):
+    """Assistant messages with only empty thinking (and optional tool_use) render nothing."""
+    from amplifier_app_cli.ui.message_renderer import render_message
+
+    con, buf = _make_console()
+    render_message(
+        {"role": "assistant", "content": content},
+        con,
+        show_thinking=True,
+    )
+
+    assert buf.getvalue() == ""
+
+
+def test_render_message_renders_only_non_empty_thinking_blocks():
+    """Mixed empty and non-empty thinking blocks render only the non-empty block."""
+    from amplifier_app_cli.ui.message_renderer import render_message
+
+    con, buf = _make_console()
+    render_message(
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": ""},
+                {"type": "thinking", "thinking": "   \n"},
+                {"type": "thinking", "thinking": "Actual reasoning summary."},
+                {"type": "text", "text": "Final response."},
+            ],
+        },
+        con,
+        show_thinking=True,
+    )
+
+    output = buf.getvalue()
+    assert "Final response." in output
+    assert "Actual reasoning summary." in output
+    assert output.count("Thinking:") == 1
+
+
+def test_extract_content_skips_empty_thinking_blocks():
+    """_extract_content ignores empty/whitespace-only thinking blocks when show_thinking=True."""
+    from amplifier_app_cli.ui.message_renderer import _extract_content
+
+    extracted = _extract_content(
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": ""},
+                {"type": "thinking", "thinking": " \n\t "},
+                {"type": "thinking", "thinking": None},
+                {"type": "text", "text": "Visible answer"},
+            ],
+        },
+        show_thinking=True,
+    )
+    assert extracted == "Visible answer"
+
+    extracted_with_real = _extract_content(
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": ""},
+                {"type": "thinking", "thinking": "Real thought"},
+                {"type": "text", "text": "Visible answer"},
+            ],
+        },
+        show_thinking=True,
+    )
+    assert "Real thought" in extracted_with_real
+    assert extracted_with_real.count("Thinking:") == 1
+
+
+# ---------------------------------------------------------------------------
 # is_displayable_session_message — persisted reminder display policy
 # ---------------------------------------------------------------------------
 

@@ -462,7 +462,7 @@ def register_run_command(
             # Require --provider when using --model for clarity
             console.print(
                 "[red]Error:[/red] --model requires --provider\n"
-                "Specify which provider to use: --provider anthropic --model claude-opus-4-6\n"
+                "Specify which provider to use: --provider anthropic --model claude-opus-5-6\n"
                 "Run 'amplifier provider list' to see your configured providers"
             )
             sys.exit(1)
